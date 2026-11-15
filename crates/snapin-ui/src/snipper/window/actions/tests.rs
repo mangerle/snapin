@@ -497,3 +497,29 @@ fn test_long_capture_editing_unlocks_pick_color_with_viewport_offset() {
         "编辑态下调用取色动作不应被长图录制隔离提前拦截（应执行到 clear_status_message 及后续剪贴板提交）"
     );
 }
+
+#[test]
+fn test_long_capture_striped_replay_matches_full_replay_for_dense_annotations() {
+    use snapin_annotation::{AnnotationHistory, RectAction};
+
+    let long_img = RgbaImage::from_fn(120, 1500, |x, y| {
+        Rgba([((x + y) % 250) as u8, 120, 180, 255])
+    });
+    let mut history = AnnotationHistory::default();
+    history.push(AnnotationShape::Rect(RectAction {
+        rect: Rect::new(8.0, 20.0, 100.0, 1400.0),
+        color: (255, 64, 32, 200).into(),
+        stroke_width: 4.0,
+        is_filled: false,
+        corner_radius: 6.0,
+        line_style: snapin_annotation::LineStyle::Solid,
+    }));
+
+    let mut full_pixmap = rgba_image_to_pixmap(&long_img).expect("应创建完整 Pixmap");
+    history.replay_all(&mut full_pixmap.as_mut());
+    let expected = pixmap_into_rgba_image(full_pixmap).expect("应转换为 RgbaImage");
+
+    let actual = compose_long_capture_annotations(&long_img, &history).expect("分条带合成应成功");
+    assert_eq!(actual.dimensions(), expected.dimensions());
+    assert_eq!(actual.as_raw(), expected.as_raw());
+}

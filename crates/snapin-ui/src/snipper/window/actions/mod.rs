@@ -80,45 +80,79 @@ fn collect_disjoint_dirty_rects(
     )
 }
 
-/// 将长截图画布与矢量标注局部合成，避免整图多次连续拷贝引发 3 倍内存峰值。
+/// 全图或大面积标注分条带合成时的单条带最大跨度（像素），控制瞬时 `Pixmap` 内存峰值。
+const FULL_REPLAY_STRIP_SPAN: u32 = 1024;
+
+/// 将 `long_canvas` 的指定矩形区域合成标注后写入 `output` 对应位置。
+fn replay_region_into_output(
+    output: &mut RgbaImage,
+    long_canvas: &RgbaImage,
+    annotations: &AnnotationHistory,
+    (bx, by, bw, bh): (u32, u32, u32, u32),
+) -> Option<()> {
+    let cw = long_canvas.width();
+    let sub_image = long_canvas.view(bx, by, bw, bh).to_image();
+    let mut sub_pixmap = rgba_image_to_pixmap(&sub_image)?;
+    annotations.replay_with_offset(&mut sub_pixmap.as_mut(), -(bx as f32), -(by as f32));
+    let rendered = pixmap_into_rgba_image(sub_pixmap)?;
+    let out_stride = (cw as usize).saturating_mul(4);
+    let src_stride = (bw as usize).saturating_mul(4);
+    let out_raw = output.as_mut();
+    let src_raw = rendered.as_raw();
+    let dst_x_off = (bx as usize).saturating_mul(4);
+    for row in 0..(bh as usize) {
+        let src_start = row * src_stride;
+        let dst_start = ((by as usize) + row) * out_stride + dst_x_off;
+        out_raw[dst_start..dst_start + src_stride]
+            .copy_from_slice(&src_raw[src_start..src_start + src_stride]);
+    }
+    Some(())
+}
+
+/// 将长截图画布与矢量标注局部合成，避免整图多次连续拷贝引发双倍/三倍内存峰值。
 fn compose_long_capture_annotations(
     long_canvas: &RgbaImage,
     annotations: &AnnotationHistory,
 ) -> Option<RgbaImage> {
     let (cw, ch) = long_canvas.dimensions();
+    if cw == 0 || ch == 0 {
+        return Some(long_canvas.clone());
+    }
     let total_pixels = u64::from(cw).saturating_mul(u64::from(ch));
-    let dirty_rects = collect_disjoint_dirty_rects(annotations, cw, ch);
-    let dirty_pixels: u64 = dirty_rects.as_ref().map_or(u64::MAX, |rects| {
-        rects
-            .iter()
-            .map(|(_, _, w, h)| u64::from(*w).saturating_mul(u64::from(*h)))
-            .sum()
-    });
-
-    // 若存在全局遮罩或标注几乎铺满整图，直接走整图单次合成
-    if dirty_rects.is_none() || dirty_pixels.saturating_mul(100) > total_pixels.saturating_mul(65) {
+    let Some(dirty_rects) = collect_disjoint_dirty_rects(annotations, cw, ch) else {
+        // 存在聚光灯等依赖整图坐标系的全局遮罩时，必须整图单次合成以保证蒙层与边界完整
         let mut pixmap = rgba_image_to_pixmap(long_canvas)?;
         annotations.replay_all(&mut pixmap.as_mut());
         return pixmap_into_rgba_image(pixmap);
-    }
+    };
+    let dirty_pixels: u64 = dirty_rects
+        .iter()
+        .map(|(_, _, w, h)| u64::from(*w).saturating_mul(u64::from(*h)))
+        .sum();
 
     let mut output = long_canvas.clone();
-    let out_stride = (cw as usize).saturating_mul(4);
-    let out_raw = output.as_mut();
-    for (bx, by, bw, bh) in dirty_rects? {
-        let sub_image = long_canvas.view(bx, by, bw, bh).to_image();
-        let mut sub_pixmap = rgba_image_to_pixmap(&sub_image)?;
-        annotations.replay_with_offset(&mut sub_pixmap.as_mut(), -(bx as f32), -(by as f32));
-        let rendered = pixmap_into_rgba_image(sub_pixmap)?;
-        let src_stride = (bw as usize).saturating_mul(4);
-        let src_raw = rendered.as_raw();
-        let dst_x_off = (bx as usize).saturating_mul(4);
-        for row in 0..(bh as usize) {
-            let src_start = row * src_stride;
-            let dst_start = ((by as usize) + row) * out_stride + dst_x_off;
-            out_raw[dst_start..dst_start + src_stride]
-                .copy_from_slice(&src_raw[src_start..src_start + src_stride]);
+    // 常规标注铺满面积较大（> 65%）时按条带流式合成，避免整图分配第二份完整 Pixmap
+    if dirty_pixels.saturating_mul(100) > total_pixels.saturating_mul(65) {
+        if ch >= cw {
+            let mut y = 0u32;
+            while y < ch {
+                let bh = FULL_REPLAY_STRIP_SPAN.min(ch - y);
+                replay_region_into_output(&mut output, long_canvas, annotations, (0, y, cw, bh))?;
+                y += bh;
+            }
+        } else {
+            let mut x = 0u32;
+            while x < cw {
+                let bw = FULL_REPLAY_STRIP_SPAN.min(cw - x);
+                replay_region_into_output(&mut output, long_canvas, annotations, (x, 0, bw, ch))?;
+                x += bw;
+            }
         }
+        return Some(output);
+    }
+
+    for region in dirty_rects {
+        replay_region_into_output(&mut output, long_canvas, annotations, region)?;
     }
     Some(output)
 }
