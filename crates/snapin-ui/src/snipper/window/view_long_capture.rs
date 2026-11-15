@@ -175,13 +175,13 @@ impl SnipperView {
                 self.schedule_desired_long_capture_thumbnail();
             }
         }
+        self.window.request_redraw();
         // 前帧分析刚落盘，若用户在这期间持续滑动留下了累积滚轮增量则立刻无缝续拍
         dispatch_pending_long_capture_frame(
             &self.window,
             &mut self.state,
             self.bg_image.dimensions(),
         );
-        self.window.request_redraw();
     }
 
     /// 推进长截图自动滚到底节拍；到达预定空窗间隔后触发下一轮滚动抓屏。

@@ -4,7 +4,7 @@ use super::super::clipboard::PendingClipboardJob;
 use super::super::jobs::{SnipperJobKind, SnipperJobRuntime};
 use crate::ports::{
     noop_clipboard_event_sink, noop_screen_capture_event_sink, ClipboardEventSink, JobCancel,
-    JobId, ScreenCaptureEventSink,
+    JobId, LongCaptureFrameRequest, ScreenCaptureEventSink,
 };
 use std::sync::Arc;
 
@@ -34,6 +34,8 @@ pub(crate) struct SnipperJobs {
     pub(crate) screen_capture_events: ScreenCaptureEventSink,
     /// 当前在途长截图抓屏请求标识。
     pending_screen_capture: Option<u64>,
+    /// 等待覆盖层完成一次 `RedrawRequested` 提交空输入区域后再派发的穿透抓屏请求。
+    pending_passthrough_capture: Option<(u64, LongCaptureFrameRequest)>,
     /// 下一个抓屏请求标识；用于丢弃截图会话重建后才返回的陈旧结果。
     next_screen_capture_id: u64,
 }
@@ -48,6 +50,7 @@ impl SnipperJobs {
             clipboard_events: noop_clipboard_event_sink(),
             screen_capture_events: noop_screen_capture_event_sink(),
             pending_screen_capture: None,
+            pending_passthrough_capture: None,
             next_screen_capture_id: 1,
         }
     }
@@ -69,7 +72,28 @@ impl SnipperJobs {
             return false;
         }
         self.pending_screen_capture = None;
+        if self
+            .pending_passthrough_capture
+            .as_ref()
+            .is_some_and(|(id, _)| *id == request_id)
+        {
+            self.pending_passthrough_capture = None;
+        }
         true
+    }
+
+    /// 暂存需要等待下一次 `RedrawRequested` 提交空输入区域后再执行的穿透抓屏请求。
+    pub(crate) fn stage_passthrough_capture(
+        &mut self,
+        request_id: u64,
+        request: LongCaptureFrameRequest,
+    ) {
+        self.pending_passthrough_capture = Some((request_id, request));
+    }
+
+    /// 在 `RedrawRequested` 完成表面提交后取出待派发的穿透抓屏请求。
+    pub(crate) fn take_passthrough_capture(&mut self) -> Option<(u64, LongCaptureFrameRequest)> {
+        self.pending_passthrough_capture.take()
     }
 
     /// 是否已有抓屏请求在途。
@@ -85,6 +109,7 @@ impl SnipperJobs {
     /// 丢弃在途抓屏请求标识，使随后返回的陈旧结果无法再修改已结束的截图会话。
     pub(crate) fn cancel_screen_capture(&mut self) {
         self.pending_screen_capture = None;
+        self.pending_passthrough_capture = None;
     }
 }
 
@@ -121,5 +146,26 @@ mod tests {
 
         assert!(!jobs.has_pending_screen_capture());
         assert!(!jobs.finish_screen_capture(request_id));
+        assert!(jobs.take_passthrough_capture().is_none());
+    }
+
+    #[test]
+    fn test_passthrough_capture_is_staged_and_cleared_on_cancel() {
+        let mut jobs = SnipperJobs::new();
+        let request_id = jobs.begin_screen_capture().unwrap_or_default();
+        jobs.stage_passthrough_capture(
+            request_id,
+            LongCaptureFrameRequest::new(crate::ports::WheelDelta::new(0.0, -1.0), None),
+        );
+        let staged = jobs.take_passthrough_capture();
+        assert_eq!(staged.map(|(id, _)| id), Some(request_id));
+        assert!(jobs.take_passthrough_capture().is_none());
+
+        jobs.stage_passthrough_capture(
+            request_id,
+            LongCaptureFrameRequest::new(crate::ports::WheelDelta::new(0.0, -1.0), None),
+        );
+        jobs.cancel_screen_capture();
+        assert!(jobs.take_passthrough_capture().is_none());
     }
 }
