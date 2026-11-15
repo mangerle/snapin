@@ -70,13 +70,26 @@ impl LongCaptureStitcher {
 
     /// 撤销最近一次手动头/尾裁剪并无损恢复画布、极性与锚点基准帧。
     pub fn undo_crop(&mut self) -> bool {
-        let Some(entry) = self.crop_history.pop() else {
-            return false;
+        self.undo_crop_with_head_delta().is_some()
+    }
+
+    /// 撤销最近一次手动头/尾裁剪，并返回画布首端坐标系的变化量（仅撤销头部裁剪时非零）。
+    pub fn undo_crop_with_head_delta(&mut self) -> Option<u32> {
+        let entry = self.crop_history.pop()?;
+        let head_restored = match entry.edge {
+            CropEdge::Head => {
+                let len = match self.direction {
+                    StitchDirection::Vertical => entry.removed_strip.height(),
+                    StitchDirection::Horizontal => entry.removed_strip.width(),
+                };
+                self.canvas.prepend_contiguous(&entry.removed_strip);
+                len
+            }
+            CropEdge::Tail => {
+                self.canvas.append_contiguous(&entry.removed_strip);
+                0
+            }
         };
-        match entry.edge {
-            CropEdge::Head => self.canvas.prepend_contiguous(&entry.removed_strip),
-            CropEdge::Tail => self.canvas.append_contiguous(&entry.removed_strip),
-        }
         if entry.opposite_edge_after_stitch {
             // 对侧已拼接新帧时，仅恢复被裁边对应的固定栏厚度，保留激活生长端的新锚点与极性。
             match entry.edge {
@@ -95,7 +108,7 @@ impl LongCaptureStitcher {
         }
         self.last_cropped_edge = None;
         self.generation = self.generation.wrapping_add(1);
-        true
+        Some(head_restored)
     }
 
     fn clamp_manual_crop(&self, pixels: u32) -> u32 {

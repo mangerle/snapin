@@ -2,7 +2,6 @@
 
 use super::actions::{handle_action_copy, handle_action_pin, handle_action_save};
 use super::clipboard::SnipperClipboardAction;
-use super::state::LongCaptureSession;
 pub use super::state::{commit_active_text_input, SnipperPhase, SnipperState};
 use super::types::SnipperOutcome;
 use crate::editor::toolbar::Tool;
@@ -175,10 +174,7 @@ fn handle_control_character(
     match key.to_ascii_lowercase().as_str() {
         "z" => {
             if state.phase() == SnipperPhase::LongCapturing {
-                let undone = state
-                    .long_capture
-                    .as_mut()
-                    .is_some_and(LongCaptureSession::undo_crop);
+                let undone = state.undo_long_capture_crop();
                 if undone {
                     state.set_status_message(tr("已撤销上一次裁剪"));
                 }

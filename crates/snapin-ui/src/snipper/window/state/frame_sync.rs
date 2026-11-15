@@ -106,11 +106,31 @@ impl SnipperState {
         let Some(session) = self.long_capture.as_mut() else {
             return CapturedFrameEffect::NoBgUpdate;
         };
+        let direction = session.direction;
+        let before_polarity = session.stitcher.growth_polarity();
+        let before_dims = session.stitcher.dimensions();
         let outcome = session.apply_analyzed_shift(
             analyzed.selection_frame,
             analyzed.expected_generation,
             analyzed.analysis,
         );
+        let after_dims = session.stitcher.dimensions();
+        let head_delta = if let StitchFrameOutcome::Stitched { offset, .. } = outcome {
+            if before_polarity == Some(-1) || (before_polarity.is_none() && offset < 0) {
+                match direction {
+                    snapin_render::stitching::StitchDirection::Vertical => {
+                        after_dims.1 as i64 - before_dims.1 as i64
+                    }
+                    snapin_render::stitching::StitchDirection::Horizontal => {
+                        after_dims.0 as i64 - before_dims.0 as i64
+                    }
+                }
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let region_patch = if matches!(outcome, StitchFrameOutcome::Stitched { .. })
             && analyzed.full_frame.is_none()
         {
@@ -118,6 +138,9 @@ impl SnipperState {
         } else {
             None
         };
+        if head_delta != 0 {
+            self.translate_long_capture_annotations(head_delta as f32);
+        }
         if let Some((bx, by, patch)) = region_patch {
             imageops::replace(bg_image, patch.as_ref(), i64::from(bx), i64::from(by));
         }

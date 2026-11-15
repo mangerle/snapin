@@ -200,6 +200,16 @@ impl AnnotationDocument {
         true
     }
 
+    /// 整体平移文档中的所有图元坐标。
+    pub(crate) fn translate_all(&mut self, dx: f32, dy: f32) {
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        for shape in &mut self.shapes {
+            shape.translate(dx, dy);
+        }
+    }
+
     /// 清空文档。
     pub fn clear(&mut self) {
         self.shapes.clear();

@@ -70,8 +70,15 @@ fn dispatch_long_capture_action(
             toggle_long_capture_auto_scroll(state, original_rgba)
         }
         LongCaptureAction::ToggleDirection => {
-            if let Some(session) = state.long_capture.as_mut() {
-                let message = match session.request_toggle_direction() {
+            let outcome = state
+                .long_capture
+                .as_mut()
+                .map(LongCaptureSession::request_toggle_direction);
+            if let Some(outcome) = outcome {
+                if outcome == DirectionToggleOutcome::Switched {
+                    state.clear_long_capture_annotations();
+                }
+                let message = match outcome {
                     DirectionToggleOutcome::Switched => tr("已切换长截图主方向并重置本轮拼接"),
                     DirectionToggleOutcome::NeedsConfirmation => {
                         tr("已有已拼接内容，再次点击方向按钮将清空重拍")
@@ -99,10 +106,7 @@ fn dispatch_long_capture_action(
         LongCaptureAction::CropHead => handle_crop_head_action(state),
         LongCaptureAction::CropTail => handle_crop_tail_action(state),
         LongCaptureAction::UndoCrop => {
-            let undone = state
-                .long_capture
-                .as_mut()
-                .is_some_and(LongCaptureSession::undo_crop);
+            let undone = state.undo_long_capture_crop();
             let message = if undone {
                 tr("已撤销上一次裁剪")
             } else {
@@ -255,6 +259,7 @@ fn handle_crop_head_action(state: &mut SnipperState) {
         state.set_status_message(tr("已达最小尺寸，无法继续裁剪"));
         return;
     }
+    state.translate_long_capture_annotations(-(cropped as f32));
     let msg = match direction {
         StitchDirection::Vertical => trf!("已执行上裁剪 ({}px)", "Cropped top ({}px)", cropped),
         StitchDirection::Horizontal => trf!("已执行左裁剪 ({}px)", "Cropped left ({}px)", cropped),
@@ -318,6 +323,7 @@ fn start_long_capture_recording(state: &mut SnipperState, original_rgba: &RgbaIm
     state.editor.annotation.stroke.clear();
     state.editor.annotation.toolbar.active_tool = None;
     crate::snipper::window::annotation_edit::clear(state);
+    state.clear_long_capture_annotations();
     if let Some(session) = state.long_capture.as_mut() {
         session.crop_sub_menu_open = false;
         session.start_capture(first_frame);
@@ -529,5 +535,78 @@ mod tests {
             state.session.status_message.as_deref(),
             Some(tr("已自动滚动到底部并停止"))
         );
+    }
+
+    #[test]
+    fn test_annotations_translate_on_head_mutations_and_clear_on_direction_reset() {
+        use snapin_annotation::{AnnotationShape, LineStyle, RectAction};
+
+        let mut state = SnipperState::new();
+        let rect = Rect::new(20.0, 20.0, 80.0, 120.0);
+        state.viewport.selection = SelectionState::Locked {
+            rect,
+            active_drag: None,
+        };
+        let frame0 = make_vertical_pattern(80, 120, 40);
+        state.long_capture = Some(LongCaptureSession::new(frame0));
+        let bg = RgbaImage::new(200, 200);
+
+        // 先反向前插 20px（向上滚动），使画布高度增长至 140
+        let frame_up = make_vertical_pattern(80, 120, 20);
+        let mut mutable_bg = bg.clone();
+        let req1 = state.jobs.begin_screen_capture().expect("应登记请求");
+        let full_up = {
+            let mut full = RgbaImage::new(200, 200);
+            image::imageops::replace(&mut full, &frame_up, 20, 20);
+            full
+        };
+        state.apply_captured_long_frame(&mut mutable_bg, req1, Ok(full_up));
+        assert_eq!(
+            state
+                .long_capture
+                .as_ref()
+                .expect("会话应存在")
+                .stitcher
+                .dimensions(),
+            (80, 140)
+        );
+
+        // 进入编辑态添加标注，位于 y = 60.0
+        handle_long_capture_action(&mut state, LongCaptureAction::EnterEditing, &bg);
+        state
+            .editor
+            .annotations
+            .push(AnnotationShape::Rect(RectAction {
+                rect: Rect::new(10.0, 60.0, 20.0, 20.0),
+                color: (255, 0, 0, 255).into(),
+                stroke_width: 2.0,
+                is_filled: false,
+                corner_radius: 0.0,
+                line_style: LineStyle::Solid,
+            }));
+
+        // 退出编辑态补录，上裁剪 30px，标注应平移到 y = 30.0
+        state
+            .long_capture
+            .as_mut()
+            .expect("会话应存在")
+            .resume_capturing_from_editing();
+        handle_long_capture_action(&mut state, LongCaptureAction::CropHead, &bg);
+        assert_eq!(
+            state.editor.annotations.bounds_at(0).map(|b| b.y),
+            Some(30.0)
+        );
+
+        // 撤销上裁剪，标注应恢复回 y = 60.0
+        handle_long_capture_action(&mut state, LongCaptureAction::UndoCrop, &bg);
+        assert_eq!(
+            state.editor.annotations.bounds_at(0).map(|b| b.y),
+            Some(60.0)
+        );
+
+        // 切换方向二次确认重建画布后，旧标注必须被彻底清空
+        handle_long_capture_action(&mut state, LongCaptureAction::ToggleDirection, &bg);
+        handle_long_capture_action(&mut state, LongCaptureAction::ToggleDirection, &bg);
+        assert!(!state.editor.annotations.can_undo());
     }
 }

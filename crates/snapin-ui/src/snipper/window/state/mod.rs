@@ -142,6 +142,46 @@ impl SnipperState {
         true
     }
 
+    /// 清理长截图会话关联的矢量标注与编辑游标（用于切换方向或重录重建画布时）。
+    pub(crate) fn clear_long_capture_annotations(&mut self) {
+        self.editor.annotation.active_text_input = None;
+        self.editor.annotation.is_selecting_text = false;
+        self.editor.annotation.stroke.clear();
+        self.editor.selected_annotation = None;
+        self.editor.annotation_drag = None;
+        self.editor.annotations.clear();
+    }
+
+    /// 沿当前长截图主方向同步平移已绘制的标注图元（用于头部前插、上裁剪或撤销上裁剪）。
+    pub(crate) fn translate_long_capture_annotations(&mut self, main_delta: f32) {
+        if main_delta == 0.0 {
+            return;
+        }
+        let Some(direction) = self.long_capture.as_ref().map(|s| s.direction) else {
+            return;
+        };
+        let (dx, dy) = match direction {
+            snapin_render::stitching::StitchDirection::Vertical => (0.0, main_delta),
+            snapin_render::stitching::StitchDirection::Horizontal => (main_delta, 0.0),
+        };
+        self.editor.annotations.translate_all(dx, dy);
+    }
+
+    /// 撤销最近一次长截图手动裁剪，并同步平移受到头部变化影响的已有标注。
+    pub(crate) fn undo_long_capture_crop(&mut self) -> bool {
+        let Some(restored_head) = self
+            .long_capture
+            .as_mut()
+            .and_then(LongCaptureSession::undo_crop_with_head_delta)
+        else {
+            return false;
+        };
+        if restored_head > 0 {
+            self.translate_long_capture_annotations(restored_head as f32);
+        }
+        true
+    }
+
     /// 是否存在尚未完成的媒体任务。
     pub fn has_pending_job(&self) -> bool {
         self.jobs.pending_media.is_some()

@@ -500,14 +500,12 @@ impl LongCaptureSession {
         cropped
     }
 
-    /// 撤销最近一次手动头/尾裁剪并无损恢复画布与尾端参考帧。
-    pub fn undo_crop(&mut self) -> bool {
+    /// 撤销最近一次手动头/尾裁剪，并返回画布首端增加的像素长度（供同步平移标注）。
+    pub fn undo_crop_with_head_delta(&mut self) -> Option<u32> {
         self.pending_direction_confirm = false;
-        let ok = self.stitcher.undo_crop();
-        if ok {
-            self.locked_direction = self.stitcher.growth_polarity();
-        }
-        ok
+        let restored = self.stitcher.undo_crop_with_head_delta()?;
+        self.locked_direction = self.stitcher.growth_polarity();
+        Some(restored)
     }
 
     /// 当前是否存在可撤销的手动头/尾裁剪记录。
