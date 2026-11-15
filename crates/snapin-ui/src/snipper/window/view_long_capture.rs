@@ -44,13 +44,18 @@ impl SnipperView {
         }
         match self
             .state
-            .plan_long_frame_analysis(&self.bg_image, request_id, result)
+            .plan_long_frame_analysis(&mut self.bg_image, request_id, result)
         {
             PlannedLongFrame::Completed(CapturedFrameEffect::Stale) => {
                 self.window.request_redraw();
                 return;
             }
-            PlannedLongFrame::Completed(_) => {}
+            PlannedLongFrame::Completed(effect) => {
+                if effect == CapturedFrameEffect::BgUpdated {
+                    self.finish_analyzed_effect(effect);
+                    return;
+                }
+            }
             PlannedLongFrame::Dispatch(task) => {
                 match self.long_capture_worker.schedule_frame_analysis(task) {
                     Ok(()) => self.window.request_redraw(),

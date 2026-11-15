@@ -130,6 +130,8 @@ pub struct LongCaptureSession {
     pub(crate) desired_thumbnail_spec: Option<(u64, ThumbnailRenderSpec)>,
     /// 最近一次在面板上展示使用的缩略图规格，供拼接提交后提前派发后台预生成
     pub(crate) last_thumbnail_spec: Option<ThumbnailRenderSpec>,
+    /// 重录开始后是否等待一次无滚轮实时抓屏以替换过期选区首帧
+    pub(crate) pending_fresh_start: bool,
     /// 滚轮增量蓄水池与自动滚动驱动器
     scroll_driver: LongCaptureScrollDriver,
 }
@@ -169,6 +171,7 @@ impl LongCaptureSession {
             async_thumbnail_enabled: false,
             desired_thumbnail_spec: None,
             last_thumbnail_spec: None,
+            pending_fresh_start: false,
             scroll_driver,
         }
     }
@@ -204,6 +207,7 @@ impl LongCaptureSession {
             async_thumbnail_enabled: self.async_thumbnail_enabled,
             desired_thumbnail_spec: self.desired_thumbnail_spec,
             last_thumbnail_spec: self.last_thumbnail_spec,
+            pending_fresh_start: self.pending_fresh_start,
             scroll_driver: self.scroll_driver.clone(),
         }
     }
@@ -308,6 +312,22 @@ impl LongCaptureSession {
         self.viewport_offset_x = 0.0;
         self.last_feed_time = Instant::now();
         self.thumbnail_rect = None;
+        self.pending_fresh_start = false;
+    }
+
+    /// 用实时抓屏返回的最新选区画面替换重录首帧，保留已激活的自动滚动状态。
+    pub(crate) fn apply_fresh_first_frame(&mut self, first_frame: image::RgbaImage) {
+        let mut options = *self.stitcher.options();
+        options.auto_crop_reverse = self.auto_crop;
+        self.stitcher = LongCaptureStitcher::new(first_frame, self.direction, options);
+        self.reset_direction();
+        self.sync_scroll_frame_span();
+        self.is_matched = true;
+        self.viewport_offset_y = 0.0;
+        self.viewport_offset_x = 0.0;
+        self.last_feed_time = Instant::now();
+        self.thumbnail_rect = None;
+        self.pending_fresh_start = false;
     }
 
     /// 直接切换拼接方向并从最近一帧重建画布。
@@ -447,6 +467,9 @@ impl LongCaptureSession {
 
     /// 取出下一批准备提交给底层滚动注入的增量。
     pub(crate) fn take_ready_dispatch_delta(&mut self, now: Instant) -> Option<WheelDelta> {
+        if self.pending_fresh_start {
+            return Some(WheelDelta::default());
+        }
         self.scroll_driver
             .take_ready_dispatch_delta(self.direction, now)
     }

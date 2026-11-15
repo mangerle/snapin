@@ -33,7 +33,7 @@ impl SnipperState {
     /// 校验异步抓屏回调并将其封装为无需持有 `&SnipperState` 的后台分析任务。
     pub(crate) fn plan_long_frame_analysis(
         &mut self,
-        bg_image: &RgbaImage,
+        bg_image: &mut RgbaImage,
         request_id: u64,
         result: Result<RgbaImage, PortError>,
     ) -> PlannedLongFrame {
@@ -45,6 +45,7 @@ impl SnipperState {
             Err(error) => {
                 self.jobs.finish_screen_capture(request_id);
                 if let Some(session) = self.long_capture.as_mut() {
+                    session.pending_fresh_start = false;
                     session.stop_auto_scroll();
                 }
                 warn!("长截图抓屏失败，请求序号: {request_id}，原因: {error}");
@@ -63,6 +64,29 @@ impl SnipperState {
         if !self.is_valid_long_capture_dimensions(bg_image, &frame, (bounds.2, bounds.3)) {
             self.jobs.finish_screen_capture(request_id);
             return PlannedLongFrame::Completed(CapturedFrameEffect::NoBgUpdate);
+        }
+        let is_fresh_start = self
+            .long_capture
+            .as_ref()
+            .is_some_and(|session| session.pending_fresh_start);
+        if is_fresh_start {
+            self.jobs.finish_screen_capture(request_id);
+            let (full_frame, selection_frame) =
+                crate::snipper::window::jobs::split_captured_frame_and_selection(frame, bounds);
+            if let Some(full) = full_frame {
+                *bg_image = full;
+            } else {
+                imageops::replace(
+                    bg_image,
+                    &selection_frame,
+                    i64::from(bounds.0),
+                    i64::from(bounds.1),
+                );
+            }
+            if let Some(session) = self.long_capture.as_mut() {
+                session.apply_fresh_first_frame(selection_frame);
+            }
+            return PlannedLongFrame::Completed(CapturedFrameEffect::BgUpdated);
         }
         let Some(session) = self.long_capture.as_ref() else {
             self.jobs.finish_screen_capture(request_id);
@@ -295,7 +319,7 @@ mod tests {
         let req_id = state.jobs.begin_screen_capture().expect("应成功登记请求");
         let next_screen = textured_screen(220, 220, 48);
         let PlannedLongFrame::Dispatch(task) =
-            state.plan_long_frame_analysis(&bg, req_id, Ok(next_screen.clone()))
+            state.plan_long_frame_analysis(&mut bg, req_id, Ok(next_screen.clone()))
         else {
             panic!("合法抓屏帧应规划为后台分析任务");
         };
@@ -375,7 +399,7 @@ mod tests {
         let region_only = image::GenericImageView::view(&next_full, 20, 20, 160, 160).to_image();
         let req_id = state.jobs.begin_screen_capture().expect("应成功登记请求");
         let PlannedLongFrame::Dispatch(task) =
-            state.plan_long_frame_analysis(&bg, req_id, Ok(region_only.clone()))
+            state.plan_long_frame_analysis(&mut bg, req_id, Ok(region_only.clone()))
         else {
             panic!("局部选区尺寸帧应合法通过前置校验");
         };

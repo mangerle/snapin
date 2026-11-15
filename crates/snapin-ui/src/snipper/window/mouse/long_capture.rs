@@ -327,6 +327,7 @@ fn start_long_capture_recording(state: &mut SnipperState, original_rgba: &RgbaIm
     if let Some(session) = state.long_capture.as_mut() {
         session.crop_sub_menu_open = false;
         session.start_capture(first_frame);
+        session.pending_fresh_start = true;
     }
     state.set_status_message(tr("长截图录制中：在选区内滚动鼠标自动拼接"));
     true
@@ -608,5 +609,48 @@ mod tests {
         handle_long_capture_action(&mut state, LongCaptureAction::ToggleDirection, &bg);
         handle_long_capture_action(&mut state, LongCaptureAction::ToggleDirection, &bg);
         assert!(!state.editor.annotations.can_undo());
+    }
+
+    #[test]
+    fn test_restart_recording_refreshes_first_frame_from_live_capture() {
+        let mut state = SnipperState::new();
+        let rect = Rect::new(20.0, 20.0, 80.0, 120.0);
+        state.viewport.selection = SelectionState::Locked {
+            rect,
+            active_drag: None,
+        };
+        let stale_bg = RgbaImage::from_pixel(200, 200, Rgba([10, 10, 10, 255]));
+        let mut session = LongCaptureSession::new(make_vertical_pattern(80, 120, 0));
+        session.toggle_capture();
+        state.long_capture = Some(session);
+
+        // 暂停后点击“开始”重录，应标记 pending_fresh_start 并优先产出零滚轮刷新请求
+        handle_long_capture_action(&mut state, LongCaptureAction::ToggleCapture, &stale_bg);
+        let session = state.long_capture.as_mut().expect("会话应存在");
+        assert!(session.pending_fresh_start);
+        assert_eq!(
+            session.take_ready_dispatch_delta(std::time::Instant::now()),
+            Some(crate::ports::WheelDelta::default())
+        );
+
+        // 模拟实时抓屏返回新选区画面，应直接替换首帧并更新 bg_image 对应区域
+        let mut bg_mut = stale_bg.clone();
+        let live_frame = make_vertical_pattern(80, 120, 100);
+        let req = state.jobs.begin_screen_capture().expect("应登记请求");
+        let planned = state.plan_long_frame_analysis(&mut bg_mut, req, Ok(live_frame.clone()));
+        assert!(matches!(
+            planned,
+            crate::snipper::window::state::frame_sync::PlannedLongFrame::Completed(
+                crate::snipper::window::state::CapturedFrameEffect::BgUpdated
+            )
+        ));
+        let refreshed = state.long_capture.as_ref().expect("会话应存在");
+        assert!(!refreshed.pending_fresh_start);
+        assert_eq!(refreshed.stitcher.last_frame(), &live_frame);
+        assert_eq!(
+            bg_mut.get_pixel(20, 20),
+            live_frame.get_pixel(0, 0),
+            "实时首帧应同步回写 bg_image 选区区域"
+        );
     }
 }
