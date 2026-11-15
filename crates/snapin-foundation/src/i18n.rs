@@ -328,6 +328,10 @@ pub fn tr(zh: &str) -> &str {
         }
         "已撤销上一次裁剪" => "Undid last crop",
         "暂无可撤销的裁剪记录" => "No crop action to undo",
+        "补录" => "Resume Capture",
+        "已返回长截图暂停态：可继续滚动补录或裁剪头尾" => {
+            "Returned to long capture paused state: scroll to resume capture or crop edges"
+        }
         "再次点击确认清空画布并切换方向" => {
             "Click again to confirm clearing canvas and switching direction"
         }
