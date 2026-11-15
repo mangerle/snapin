@@ -1192,3 +1192,84 @@ fn test_periodic_table_with_unique_cell_markers_survives_pyramid_coarse_filterin
     );
     assert!(res.is_matched(options.confidence_threshold));
 }
+
+#[test]
+fn test_transient_sticky_footer_miss_followed_by_footer_disappear_leaves_no_artifact() {
+    let width = 80u32;
+    let height = 200u32;
+    let footer_h = 30u32;
+    let build_frame = |scroll: u32, with_footer: bool| -> RgbaImage {
+        let mut img = RgbaImage::new(width, height);
+        for y in 0..height {
+            let is_footer = with_footer && y >= height - footer_h;
+            for x in 0..width {
+                if is_footer {
+                    img.put_pixel(x, y, Rgba([255, 0, 255, 255]));
+                } else {
+                    let doc_y = y + scroll;
+                    img.put_pixel(x, y, Rgba([(doc_y % 250) as u8, 80, 128, 255]));
+                }
+            }
+        }
+        img
+    };
+
+    let mut stitcher = LongCaptureStitcher::new(
+        build_frame(0, true),
+        StitchDirection::Vertical,
+        StitchOptions::default(),
+    );
+
+    let g1 = stitcher.generation();
+    assert!(stitcher
+        .apply_analyzed_shift(
+            build_frame(40, true),
+            g1,
+            FrameShiftAnalysis::Matched(MatchResult {
+                offset: 40,
+                confidence: 0.98,
+                sticky_header_size: 0,
+                sticky_footer_size: footer_h,
+            }),
+        )
+        .is_stitched());
+
+    // 第 2 帧：页脚仍在但检测器漏检返回 sticky_footer_size = 0
+    let g2 = stitcher.generation();
+    assert!(stitcher
+        .apply_analyzed_shift(
+            build_frame(80, true),
+            g2,
+            FrameShiftAnalysis::Matched(MatchResult {
+                offset: 40,
+                confidence: 0.98,
+                sticky_header_size: 0,
+                sticky_footer_size: 0,
+            }),
+        )
+        .is_stitched());
+
+    // 第 3 帧：页脚真实收起消失，此前附着的页脚仍应被剥离，不得残留在画布正文中间
+    let g3 = stitcher.generation();
+    assert!(stitcher
+        .apply_analyzed_shift(
+            build_frame(120, false),
+            g3,
+            FrameShiftAnalysis::Matched(MatchResult {
+                offset: 40,
+                confidence: 0.98,
+                sticky_header_size: 0,
+                sticky_footer_size: 0,
+            }),
+        )
+        .is_stitched());
+
+    let canvas = stitcher.canvas();
+    for y in 0..canvas.height() {
+        assert_ne!(
+            canvas.get_pixel(width / 2, y).0,
+            [255, 0, 255, 255],
+            "第 {y} 行残留了已收起的旧固定页脚像素"
+        );
+    }
+}

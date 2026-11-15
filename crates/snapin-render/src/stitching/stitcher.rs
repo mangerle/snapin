@@ -7,7 +7,7 @@ use super::canvas_ops::{
 };
 use super::history::{CropEdge, CropHistory};
 use super::matcher::{estimate_shift, frames_visually_unchanged};
-use super::overlay::{heal_canvas_with_floating_mask, OverlayHealSpec};
+use super::overlay::{heal_canvas_with_floating_mask, sticky_band_still_present, OverlayHealSpec};
 use super::paged_canvas::{PagedCanvas, PagedCanvasSnapshot};
 use super::thumbnail::ThumbnailCache;
 use super::types::{
@@ -259,7 +259,19 @@ impl LongCaptureStitcher {
     ) -> (MatchResult, StitchFrameOutcome) {
         let step = result.offset as u32;
         let frame_main = self.main_axis_spans().1;
-        let footer = result.sticky_footer_size.min(frame_main / 2);
+        let mut footer = result.sticky_footer_size.min(frame_main / 2);
+        if footer == 0
+            && self.attached_footer_size > 0
+            && sticky_band_still_present(
+                &self.last_frame,
+                frame,
+                self.direction,
+                self.attached_footer_size,
+                true,
+            )
+        {
+            footer = self.attached_footer_size.min(frame_main / 2);
+        }
         let peel = if self.attached_footer_size > 0 {
             self.attached_footer_size
         } else {
@@ -310,7 +322,19 @@ impl LongCaptureStitcher {
     ) -> (MatchResult, StitchFrameOutcome) {
         let step = (-result.offset) as u32;
         let frame_main = self.main_axis_spans().1;
-        let header = result.sticky_header_size.min(frame_main / 2);
+        let mut header = result.sticky_header_size.min(frame_main / 2);
+        if header == 0
+            && self.attached_header_size > 0
+            && sticky_band_still_present(
+                &self.last_frame,
+                frame,
+                self.direction,
+                self.attached_header_size,
+                false,
+            )
+        {
+            header = self.attached_header_size.min(frame_main / 2);
+        }
         let peel = if self.attached_header_size > 0 {
             self.attached_header_size
         } else {

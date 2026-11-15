@@ -434,6 +434,43 @@ pub(crate) struct OverlayHealSpec<'a> {
     pub(crate) is_prepend: bool,
 }
 
+/// 检查先前已确认的固定边栏在当前帧中是否仍然大面积保持静态（防止单帧局部动画导致 `attached_*` 状态归零）。
+pub(crate) fn sticky_band_still_present(
+    prev: &RgbaImage,
+    curr: &RgbaImage,
+    direction: StitchDirection,
+    band_size: u32,
+    from_end: bool,
+) -> bool {
+    let (prev_main, prev_cross) = axis_dims(prev, direction);
+    let (curr_main, curr_cross) = axis_dims(curr, direction);
+    if band_size == 0 || prev_main != curr_main || prev_cross != curr_cross || curr_cross == 0 {
+        return false;
+    }
+    let band = band_size.min(curr_main / 2);
+    if band == 0 {
+        return false;
+    }
+    let m_start = if from_end { curr_main - band } else { 0 };
+    let m_end = m_start + band;
+    let c_step = (curr_cross / 32).max(1);
+    let mut total = 0usize;
+    let mut static_count = 0usize;
+    for m in m_start..m_end {
+        let mut c = 0u32;
+        while c < curr_cross {
+            let p = read_axis_pixel(prev, m, c, direction);
+            let q = read_axis_pixel(curr, m, c, direction);
+            total += 1;
+            if p[0].abs_diff(q[0]) <= 6 && p[1].abs_diff(q[1]) <= 6 && p[2].abs_diff(q[2]) <= 6 {
+                static_count += 1;
+            }
+            c += c_step;
+        }
+    }
+    total > 0 && static_count.saturating_mul(100) >= total.saturating_mul(70)
+}
+
 /// 识别静止不动的局部浮动浮层（如右下角悬浮按钮），并用当前帧刚刚滑出遮挡区的新露像素覆盖抹平旧残影。
 pub(crate) fn heal_canvas_with_floating_mask(canvas: &mut PagedCanvas, spec: &OverlayHealSpec<'_>) {
     let (frame_main, cross_span) = axis_dims(spec.curr, spec.direction);
