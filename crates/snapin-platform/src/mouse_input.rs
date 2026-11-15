@@ -482,6 +482,11 @@ fn simulate_linux_wheel(spec: WheelInputSpec) -> Result<(), PlatformError> {
         return Ok(());
     }
     if try_ydotool_wheel(steps_x, steps_y) {
+        if spec.focus_point.is_some() {
+            tracing::debug!(
+                "已通过 ydotool 注入滚轮步数 ({steps_x}, {steps_y})；纯 Wayland ydotool 通路无法读取并原子还原光标位置，请确保指针位于目标滚动选区内"
+            );
+        }
         return Ok(());
     }
     if !prefer_xdotool && try_xdotool_wheel(steps_x, steps_y, spec.focus_point) {
@@ -512,8 +517,8 @@ fn try_xdotool_wheel(steps_x: i32, steps_y: i32, focus_point: Option<(f32, f32)>
         cmd.args([
             "mousemove",
             "--sync",
-            &fx.round().to_string(),
-            &fy.round().to_string(),
+            &fx.max(0.0).round().to_string(),
+            &fy.max(0.0).round().to_string(),
         ]);
     }
     if steps_y != 0 {

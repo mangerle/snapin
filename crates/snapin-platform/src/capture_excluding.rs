@@ -177,16 +177,21 @@ async fn capture_linux_non_gnome_fallback(
     }
 
     if let Some((x, y, width, height)) = region.filter(|&(_, _, w, h)| w > 0 && h > 0) {
-        let cli_bytes = tokio::task::spawn_blocking(move || {
+        let cli_result = tokio::task::spawn_blocking(move || {
             try_capture_linux_cli_region(is_wayland, (x, y, width, height))
         })
         .await
         .ok()
         .flatten();
-        if let Some(png_bytes) = cli_bytes {
+        if let Some((png_bytes, crop_offset)) = cli_result {
             if let Ok(image) = decode_extension_screenshot(png_bytes).await {
                 if image.dimensions() == (width, height) {
                     return Ok(image);
+                }
+                if let Some(cropped) =
+                    extract_exact_region_from_captured(image, crop_offset, (width, height))
+                {
+                    return Ok(cropped);
                 }
             }
         }
@@ -209,27 +214,259 @@ fn is_gnome_desktop(desktop_env: &str) -> bool {
     lower.contains("gnome") || lower.contains("ubuntu")
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LinuxMonitorGeometry {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub scale_factor: f64,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn sanitize_scale_factor(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_hyprland_monitors_json(raw: &[u8]) -> Vec<LinuxMonitorGeometry> {
+    let Ok(items) = serde_json::from_slice::<Vec<serde_json::Value>>(raw) else {
+        return Vec::new();
+    };
+    let mut geometries = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(scale) = item.get("scale").and_then(serde_json::Value::as_f64) else {
+            continue;
+        };
+        let scale_factor = sanitize_scale_factor(scale);
+        let Some(lx) = item.get("x").and_then(serde_json::Value::as_i64) else {
+            continue;
+        };
+        let Some(ly) = item.get("y").and_then(serde_json::Value::as_i64) else {
+            continue;
+        };
+        let Some(pw) = item
+            .get("width")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+        else {
+            continue;
+        };
+        let Some(ph) = item
+            .get("height")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+        else {
+            continue;
+        };
+        geometries.push(LinuxMonitorGeometry {
+            x: (lx as f64 * scale_factor).round() as i32,
+            y: (ly as f64 * scale_factor).round() as i32,
+            width: pw,
+            height: ph,
+            scale_factor,
+        });
+    }
+    geometries
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_sway_outputs_json(raw: &[u8]) -> Vec<LinuxMonitorGeometry> {
+    let Ok(items) = serde_json::from_slice::<Vec<serde_json::Value>>(raw) else {
+        return Vec::new();
+    };
+    let mut geometries = Vec::with_capacity(items.len());
+    for item in items {
+        if !item
+            .get("active")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let Some(rect) = item.get("rect") else {
+            continue;
+        };
+        let Some(lx) = rect.get("x").and_then(serde_json::Value::as_i64) else {
+            continue;
+        };
+        let Some(ly) = rect.get("y").and_then(serde_json::Value::as_i64) else {
+            continue;
+        };
+        let Some(lw) = rect.get("width").and_then(serde_json::Value::as_u64) else {
+            continue;
+        };
+        let Some(lh) = rect.get("height").and_then(serde_json::Value::as_u64) else {
+            continue;
+        };
+        let scale_factor = sanitize_scale_factor(
+            item.get("scale")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(1.0),
+        );
+        let pw = item
+            .get("current_mode")
+            .and_then(|m| m.get("width"))
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or_else(|| (lw as f64 * scale_factor).round() as u32);
+        let ph = item
+            .get("current_mode")
+            .and_then(|m| m.get("height"))
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or_else(|| (lh as f64 * scale_factor).round() as u32);
+        geometries.push(LinuxMonitorGeometry {
+            x: (lx as f64 * scale_factor).round() as i32,
+            y: (ly as f64 * scale_factor).round() as i32,
+            width: pw,
+            height: ph,
+            scale_factor,
+        });
+    }
+    geometries
+}
+
 #[cfg(target_os = "linux")]
-fn try_capture_linux_cli_region(is_wayland: bool, region: (u32, u32, u32, u32)) -> Option<Vec<u8>> {
+fn collect_linux_monitor_geometries() -> Vec<LinuxMonitorGeometry> {
     use std::process::Command;
 
-    let (x, y, width, height) = region;
+    const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        let mut cmd = Command::new("hyprctl");
+        cmd.args(["monitors", "-j"]);
+        if let Ok(output) = output_with_timeout(cmd, PROBE_TIMEOUT) {
+            if output.status.success() {
+                let parsed = parse_hyprland_monitors_json(&output.stdout);
+                if !parsed.is_empty() {
+                    return parsed;
+                }
+            }
+        }
+    }
+
+    if std::env::var_os("SWAYSOCK").is_some() {
+        let mut cmd = Command::new("swaymsg");
+        cmd.args(["-t", "get_outputs"]);
+        if let Ok(output) = output_with_timeout(cmd, PROBE_TIMEOUT) {
+            if output.status.success() {
+                let parsed = parse_sway_outputs_json(&output.stdout);
+                if !parsed.is_empty() {
+                    return parsed;
+                }
+            }
+        }
+    }
+
+    Vec::new()
+}
+
+/// 将虚拟桌面物理像素区域换算为 Wayland `grim` 所需的逻辑坐标框及解码后精准裁剪偏移。
+///
+/// `grim -g` 始终使用合成器逻辑坐标，直接传入物理像素会在 HiDPI 或分数缩放屏幕下
+/// 抓偏甚至尺寸失配进而退化全屏 Portal；本函数按目标显示器缩放比向外取整扩展逻辑框，
+/// 确保 `grim` 输出覆盖完整物理选区，再交由 [`extract_exact_region_from_captured`] 精确裁齐。
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn compute_grim_logical_region(
+    monitors: &[LinuxMonitorGeometry],
+    region: (u32, u32, u32, u32),
+) -> (i32, i32, u32, u32, (u32, u32)) {
+    let (rx, ry, rw, rh) = region;
+    if monitors.is_empty() || rw == 0 || rh == 0 {
+        return (rx as i32, ry as i32, rw, rh, (0, 0));
+    }
+
+    let origin_x = monitors.iter().map(|m| i64::from(m.x)).min().unwrap_or(0);
+    let origin_y = monitors.iter().map(|m| i64::from(m.y)).min().unwrap_or(0);
+    let abs_x = origin_x + i64::from(rx);
+    let abs_y = origin_y + i64::from(ry);
+    let center_x = abs_x + i64::from(rw) / 2;
+    let center_y = abs_y + i64::from(rh) / 2;
+
+    let target_monitor = monitors
+        .iter()
+        .find(|m| {
+            let mx = i64::from(m.x);
+            let my = i64::from(m.y);
+            center_x >= mx
+                && center_x < mx + i64::from(m.width)
+                && center_y >= my
+                && center_y < my + i64::from(m.height)
+        })
+        .or_else(|| monitors.first());
+
+    let Some(monitor) = target_monitor else {
+        return (rx as i32, ry as i32, rw, rh, (0, 0));
+    };
+    let scale = if monitor.scale_factor.is_finite() && monitor.scale_factor > 0.0 {
+        monitor.scale_factor
+    } else {
+        1.0
+    };
+    if (scale - 1.0).abs() <= f64::EPSILON {
+        return (
+            i32::try_from(abs_x).unwrap_or(rx as i32),
+            i32::try_from(abs_y).unwrap_or(ry as i32),
+            rw,
+            rh,
+            (0, 0),
+        );
+    }
+
+    let mon_lx = (f64::from(monitor.x) / scale).round() as i64;
+    let mon_ly = (f64::from(monitor.y) / scale).round() as i64;
+    let local_x = abs_x - i64::from(monitor.x);
+    let local_y = abs_y - i64::from(monitor.y);
+
+    let lx_rel = (local_x as f64 / scale).floor() as i64;
+    let ly_rel = (local_y as f64 / scale).floor() as i64;
+    let rx_rel = ((local_x + i64::from(rw)) as f64 / scale).ceil() as i64;
+    let by_rel = ((local_y + i64::from(rh)) as f64 / scale).ceil() as i64;
+
+    let lw = u32::try_from((rx_rel - lx_rel).max(1)).unwrap_or(rw);
+    let lh = u32::try_from((by_rel - ly_rel).max(1)).unwrap_or(rh);
+    let grim_x = i32::try_from(mon_lx + lx_rel).unwrap_or(rx as i32);
+    let grim_y = i32::try_from(mon_ly + ly_rel).unwrap_or(ry as i32);
+    let crop_x =
+        u32::try_from(local_x.saturating_sub((lx_rel as f64 * scale).round() as i64)).unwrap_or(0);
+    let crop_y =
+        u32::try_from(local_y.saturating_sub((ly_rel as f64 * scale).round() as i64)).unwrap_or(0);
+
+    (grim_x, grim_y, lw, lh, (crop_x, crop_y))
+}
+
+#[cfg(target_os = "linux")]
+fn try_capture_linux_cli_region(
+    is_wayland: bool,
+    region: (u32, u32, u32, u32),
+) -> Option<(Vec<u8>, (u32, u32))> {
+    use std::process::Command;
+
     if is_wayland {
+        let monitors = collect_linux_monitor_geometries();
+        let (gx, gy, gw, gh, crop_offset) = compute_grim_logical_region(&monitors, region);
         let mut grim = Command::new("grim");
-        grim.args(["-g", &format!("{x},{y} {width}x{height}"), "-"]);
+        grim.args(["-g", &format!("{gx},{gy} {gw}x{gh}"), "-"]);
         if let Ok(output) = output_with_timeout(grim, CLI_REGION_CAPTURE_TIMEOUT) {
             if output.status.success() && !output.stdout.is_empty() {
-                return Some(output.stdout);
+                return Some((output.stdout, crop_offset));
             }
         }
         return None;
     }
 
+    let (x, y, width, height) = region;
     let mut maim = Command::new("maim");
     maim.args(["-g", &format!("{width}x{height}+{x}+{y}")]);
     if let Ok(output) = output_with_timeout(maim, CLI_REGION_CAPTURE_TIMEOUT) {
         if output.status.success() && !output.stdout.is_empty() {
-            return Some(output.stdout);
+            return Some((output.stdout, (0, 0)));
         }
     }
     None
@@ -567,5 +804,73 @@ mod tests {
         assert!(is_gnome_desktop("GNOME"));
         assert!(!is_gnome_desktop("KDE"));
         assert!(!is_gnome_desktop("sway"));
+    }
+
+    #[test]
+    fn test_compute_grim_logical_region_scales_hidpi_and_preserves_crop_offset() {
+        let monitors = vec![LinuxMonitorGeometry {
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+            scale_factor: 2.0,
+        }];
+        let (gx, gy, gw, gh, offset) = compute_grim_logical_region(&monitors, (101, 203, 301, 401));
+        assert_eq!((gx, gy, gw, gh), (50, 101, 151, 201));
+        assert_eq!(offset, (1, 1));
+    }
+
+    #[test]
+    fn test_compute_grim_logical_region_handles_fractional_scale_and_negative_origin() {
+        let monitors = vec![
+            LinuxMonitorGeometry {
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+            },
+            LinuxMonitorGeometry {
+                x: 0,
+                y: 0,
+                width: 2880,
+                height: 1800,
+                scale_factor: 1.5,
+            },
+        ];
+        // 虚拟桌面偏移 x=1920+150=2070 对应右侧 1.5x 屏局部坐标 (150, 300)
+        let (gx, gy, gw, gh, offset) =
+            compute_grim_logical_region(&monitors, (2070, 300, 300, 450));
+        assert_eq!((gx, gy, gw, gh), (100, 200, 200, 300));
+        assert_eq!(offset, (0, 0));
+    }
+
+    #[test]
+    fn test_parse_hyprland_and_sway_monitors_json() {
+        let hypr = br#"[{"x": 0, "y": 0, "width": 3840, "height": 2160, "scale": 2.0}]"#;
+        let parsed_hypr = parse_hyprland_monitors_json(hypr);
+        assert_eq!(
+            parsed_hypr,
+            vec![LinuxMonitorGeometry {
+                x: 0,
+                y: 0,
+                width: 3840,
+                height: 2160,
+                scale_factor: 2.0,
+            }]
+        );
+
+        let sway = br#"[{"active": true, "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080}, "scale": 1.5, "current_mode": {"width": 2880, "height": 1620}}]"#;
+        let parsed_sway = parse_sway_outputs_json(sway);
+        assert_eq!(
+            parsed_sway,
+            vec![LinuxMonitorGeometry {
+                x: 0,
+                y: 0,
+                width: 2880,
+                height: 1620,
+                scale_factor: 1.5,
+            }]
+        );
     }
 }
