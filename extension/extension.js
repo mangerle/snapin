@@ -123,14 +123,15 @@ export default class SnapinHelperExtension extends Extension {
         this._scrollRemainderX = 0;
         this._scrollRemainderY = 0;
 
-        // 2. 监听全局窗口创建事件：贴图窗口一诞生立即强制置顶，并设为 UTILITY 类型从 Dock 隐藏
+        // 2. 监听全局窗口创建事件：贴图窗口一诞生立即强制置顶，并设为 UTILITY 类型从 Dock 隐藏；
+        //    截图覆盖层一诞生同样强制置顶，防止长截图向下方窗口聚焦注入滚轮时被覆盖。
         this._windowCreatedId = global.display.connect('window-created', (_display, metaWin) => {
-            this._applyPinAttributes(metaWin);
+            this._applyWindowAttributes(metaWin);
             if (!metaWin) return;
             // 部分窗口在 map 之后才写入标题，补挂一次性监听确保属性最终生效
             const watcher = { window: metaWin, id: 0 };
             watcher.id = metaWin.connect('notify::title', () => {
-                this._applyPinAttributes(metaWin);
+                this._applyWindowAttributes(metaWin);
                 metaWin.disconnect(watcher.id);
                 this._titleWatchers.delete(watcher);
             });
@@ -227,6 +228,8 @@ export default class SnapinHelperExtension extends Extension {
                         || targetY < rect.y || targetY >= rect.y + rect.height) {
                         continue;
                     }
+                    // 在激活下方目标窗口前再次确保截图覆盖层保持置顶层级，避免目标窗口提升后遮挡覆盖层
+                    this._ensureOverlayWindowsAbove(actors);
                     if (typeof global.display.focus_window === 'function') {
                         global.display.focus_window(win);
                     } else {
@@ -314,6 +317,40 @@ export default class SnapinHelperExtension extends Extension {
         let wmClass = metaWin.get_wm_class ? metaWin.get_wm_class() : '';
         if (wmClass === 'snapin-pin') return true;
         return !!title && (title.startsWith('pin_') || title.startsWith('clip_'));
+    }
+
+    /**
+     * 判断窗口是否为 Snapin 截图交互覆盖层窗口。
+     * @param {Meta.Window} metaWin 目标窗口
+     * @returns {boolean} 是否为截图覆盖层
+     */
+    _isOverlayWindow(metaWin) {
+        if (!metaWin || this._isPasterWindow(metaWin)) return false;
+        const title = metaWin.get_title() || '';
+        const wmClass = (metaWin.get_wm_class ? metaWin.get_wm_class() : '') || '';
+        return title === 'Snapin' || wmClass.toLowerCase() === 'snapin';
+    }
+
+    /** 确保所有未最小化的截图覆盖层窗口处于 Mutter 置顶层。 */
+    _ensureOverlayWindowsAbove(actors = global.get_window_actors()) {
+        for (const actor of actors) {
+            const metaWin = actor.get_meta_window();
+            if (metaWin && !metaWin.minimized && this._isOverlayWindow(metaWin)) {
+                if (!metaWin.is_above || !metaWin.is_above()) {
+                    metaWin.make_above();
+                }
+            }
+        }
+    }
+
+    /** 统一处理贴图窗口与截图覆盖层的创建期合成器属性。 */
+    _applyWindowAttributes(metaWin) {
+        if (!metaWin) return;
+        if (this._isOverlayWindow(metaWin)) {
+            metaWin.make_above();
+            return;
+        }
+        this._applyPinAttributes(metaWin);
     }
 
     /**
