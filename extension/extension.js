@@ -228,13 +228,15 @@ export default class SnapinHelperExtension extends Extension {
                         || targetY < rect.y || targetY >= rect.y + rect.height) {
                         continue;
                     }
-                    // 在激活下方目标窗口前再次确保截图覆盖层保持置顶层级，避免目标窗口提升后遮挡覆盖层
+                    // 在激活下方目标窗口前后均确保截图覆盖层处于置顶层最顶端，
+                    // 即使目标窗口自身也是 Always On Top 也不被其遮挡。
                     this._ensureOverlayWindowsAbove(actors);
                     if (typeof global.display.focus_window === 'function') {
                         global.display.focus_window(win);
                     } else {
                         win.activate(global.get_current_time());
                     }
+                    this._ensureOverlayWindowsAbove(actors);
                     return true;
                 }
             }
@@ -331,13 +333,16 @@ export default class SnapinHelperExtension extends Extension {
         return title === 'Snapin' || wmClass.toLowerCase() === 'snapin';
     }
 
-    /** 确保所有未最小化的截图覆盖层窗口处于 Mutter 置顶层。 */
+    /** 确保所有未最小化的截图覆盖层窗口处于 Mutter 置顶层且压在同层其他置顶窗口之上。 */
     _ensureOverlayWindowsAbove(actors = global.get_window_actors()) {
         for (const actor of actors) {
             const metaWin = actor.get_meta_window();
             if (metaWin && !metaWin.minimized && this._isOverlayWindow(metaWin)) {
                 if (!metaWin.is_above || !metaWin.is_above()) {
                     metaWin.make_above();
+                }
+                if (typeof metaWin.raise === 'function') {
+                    metaWin.raise();
                 }
             }
         }
@@ -348,9 +353,14 @@ export default class SnapinHelperExtension extends Extension {
         if (!metaWin) return;
         if (this._isOverlayWindow(metaWin)) {
             metaWin.make_above();
+            if (typeof metaWin.raise === 'function') {
+                metaWin.raise();
+            }
             return;
         }
         this._applyPinAttributes(metaWin);
+        // 若当前存在活跃截图覆盖层，确保新置顶的贴图窗口不会反压过覆盖层
+        this._ensureOverlayWindowsAbove();
     }
 
     /**
