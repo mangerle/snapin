@@ -55,8 +55,7 @@ pub fn handle_mouse_wheel(state: &mut SnipperState, delta: MouseScrollDelta) -> 
         }
         if let Some(session) = &mut state.editor.annotation.active_text_input {
             session.font_size = state.editor.annotation.toolbar.sub_options.font_size;
-        }
-        if let Some(index) = selected_text_index {
+        } else if let Some(index) = selected_text_index {
             state
                 .editor
                 .annotations
@@ -101,7 +100,7 @@ pub(crate) fn normalized_wheel_delta(delta: MouseScrollDelta) -> Option<f32> {
     (delta_y != 0.0).then_some(delta_y)
 }
 
-/// 连续调节文字字号并同步当前文字会话与选中的文本图元。
+/// 连续调节文字字号；优先同步活动输入会话，否则同步选中的文本图元。
 fn adjust_text_wheel(state: &mut SnipperState, delta_y: f32, selected_text_index: Option<usize>) {
     let step = if delta_y > 0.0 { 2.0 } else { -2.0 };
     let new_font_size =
@@ -109,8 +108,7 @@ fn adjust_text_wheel(state: &mut SnipperState, delta_y: f32, selected_text_index
     state.editor.annotation.toolbar.sub_options.font_size = new_font_size;
     if let Some(session) = &mut state.editor.annotation.active_text_input {
         session.font_size = new_font_size;
-    }
-    if let Some(index) = selected_text_index {
+    } else if let Some(index) = selected_text_index {
         state
             .editor
             .annotations

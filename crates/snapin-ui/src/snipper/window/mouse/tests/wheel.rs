@@ -82,6 +82,51 @@ fn test_mouse_wheel_text_mode_font_size_adjust() {
     );
 }
 
+/// 输入第二个文字时滚动滚轮只能调整当前会话，不得同时修改已提交的第一段文字。
+#[test]
+fn test_mouse_wheel_while_editing_second_text_keeps_committed_text_size() {
+    let mut state = SnipperState::new();
+    state.editor.annotation.toolbar.active_tool = Some(Tool::Text);
+
+    // 模拟第一段文字提交后仍处于选中状态。
+    let mut first =
+        crate::editor::text_input::TextInputSession::new((100.0, 100.0), (255, 0, 0, 255), 16.0);
+    first.push_str("第一段文字");
+    state.editor.annotation.active_text_input = Some(first);
+    crate::snipper::window::events::commit_active_text_input(&mut state);
+    assert_eq!(state.editor.selected_annotation, Some(0.into()));
+
+    // 模拟开始输入第二段文字，当前会话字号仍为 16.0。
+    let mut second =
+        crate::editor::text_input::TextInputSession::new((300.0, 100.0), (255, 0, 0, 255), 16.0);
+    second.push_str("第二段文字");
+    state.editor.annotation.active_text_input = Some(second);
+    state.editor.annotation.toolbar.sub_options.font_size = 16.0;
+
+    assert!(handle_mouse_wheel(
+        &mut state,
+        MouseScrollDelta::LineDelta(0.0, 1.0)
+    ));
+
+    assert_eq!(state.editor.annotation.toolbar.sub_options.font_size, 18.0);
+    assert_eq!(
+        state
+            .editor
+            .annotation
+            .active_text_input
+            .as_ref()
+            .map(|session| session.font_size),
+        Some(18.0),
+        "第二段活动文字会话字号应随滚轮增大"
+    );
+    match state.editor.annotations.shape_at(0) {
+        Some(AnnotationShape::Text(action)) => {
+            assert_eq!(action.font_size, 16.0, "已提交的第一段文字字号不得被修改");
+        }
+        other => panic!("应为第一段 Text 图元，实际: {other:?}"),
+    }
+}
+
 /// 圆角控件滚轮必须同时更新后续参数和当前已绘制的矩形图元。
 #[test]
 fn test_corner_radius_wheel_updates_current_rectangle() {
