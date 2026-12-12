@@ -6,7 +6,7 @@ mod dbnet;
 mod engine;
 mod image_ops;
 mod local_engine;
-mod onnx_runtime;
+mod tract_runtime;
 mod types;
 
 pub use config::{load_character_dict, LocalOcrPaths, ModelInferenceConfig};
@@ -18,5 +18,5 @@ pub use image_ops::{
     preprocess_recognition_image, DetectionInput, PreprocessParams,
 };
 pub use local_engine::LocalPpOcrEngine;
-pub use onnx_runtime::is_runtime_available;
+pub use tract_runtime::is_runtime_available;
 pub use types::{OcrResult, OcrTextBlock};

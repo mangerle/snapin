@@ -44,7 +44,6 @@ icons = [
 ]
 resources = [
   { src = "../../assets/models/ppocrv6", target = "models/ppocrv6" },
-  { src = "../../assets/libs/windows/onnxruntime.dll", target = "onnxruntime.dll" },
   { src = "../../LICENSE", target = "licenses/LICENSE" },
   { src = "../../NOTICE", target = "licenses/NOTICE" },
   { src = "../../THIRD_PARTY_NOTICES.md", target = "licenses/THIRD_PARTY_NOTICES.md" },
@@ -60,7 +59,7 @@ entitlements = ""
 frameworks = []
 
 [package.metadata.packager.deb]
-depends = ["libwayland-client0", "libxkbcommon0", "libfontconfig1", "libfreetype6", "libdbus-1-3", "libonnxruntime1.23", "gstreamer1.0-tools", "gstreamer1.0-plugins-base", "gstreamer1.0-plugins-good", "gstreamer1.0-pipewire"]
+depends = ["libwayland-client0", "libxkbcommon0", "libfontconfig1", "libfreetype6", "libdbus-1-3", "gstreamer1.0-tools", "gstreamer1.0-plugins-base", "gstreamer1.0-plugins-good", "gstreamer1.0-pipewire"]
 section = "utils"
 priority = "optional"
 

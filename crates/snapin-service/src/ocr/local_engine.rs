@@ -16,17 +16,20 @@ use super::image_ops::{
     estimate_dominant_background_color, get_contrasting_text_color, preprocess_detection_image,
     preprocess_recognition_image, PreprocessParams,
 };
-use super::onnx_runtime;
+use super::tract_runtime::TractSession;
 use super::types::{OcrResult, OcrTextBlock};
 use crate::error::ServiceError;
 use image::{imageops, RgbaImage};
-use ort::environment::Environment;
-use ort::session::Session;
-use ort::value::Tensor;
 use snapin_foundation::Rect;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
+use tract_onnx::prelude::Tensor;
+
+/// 检测输入尺寸变化较少，保留少量计划即可覆盖常见窗口尺寸。
+const DET_PLAN_CACHE_CAPACITY: usize = 8;
+/// 识别输入宽度随文本行变化，使用更大的有界缓存减少重复编译。
+const REC_PLAN_CACHE_CAPACITY: usize = 32;
 
 /// 本地 PP-OCR 推理引擎（内部共享会话，可安全克隆后跨线程传递）
 #[derive(Clone)]
@@ -43,8 +46,8 @@ struct EngineInner {
 }
 
 struct OcrSessions {
-    det: Session,
-    rec: Session,
+    det: TractSession,
+    rec: TractSession,
 }
 
 impl LocalPpOcrEngine {
@@ -52,18 +55,27 @@ impl LocalPpOcrEngine {
     ///
     /// # Errors
     ///
-    /// 当模型文件缺失、字符字典解析失败或 ONNX Runtime 动态库不可用时返回领域错误。
+    /// 当模型文件缺失、字符字典解析失败或纯 Rust 推理模型加载失败时返回领域错误。
     pub fn new(custom_dir: Option<&Path>) -> Result<Self, ServiceError> {
         let paths = LocalOcrPaths::resolve_model_paths(custom_dir)?;
         let dict = load_character_dict(&paths.rec_config)?;
-        let env = onnx_runtime::environment()?;
         let threads = std::thread::available_parallelism()
             .map(|value| value.get())
             .unwrap_or(2)
             .clamp(1, 4);
 
-        let det = build_session(&env, &paths.det_model, threads, "det_session")?;
-        let rec = build_session(&env, &paths.rec_model, threads, "rec_session")?;
+        let det = TractSession::load(
+            &paths.det_model,
+            DET_PLAN_CACHE_CAPACITY,
+            threads,
+            "det_session",
+        )?;
+        let rec = TractSession::load(
+            &paths.rec_model,
+            REC_PLAN_CACHE_CAPACITY,
+            threads,
+            "rec_session",
+        )?;
 
         tracing::info!(
             "已成功初始化本地 PP-OCR 引擎，检测模型: {:?}，识别模型: {:?}，字典规模: {} 字符",
@@ -151,18 +163,13 @@ impl EngineInner {
         if detection_input.chw.is_empty() {
             return Ok(Vec::new());
         }
-        let (det_dims, probability_map) = self.run_detection(
+        self.run_detection(
             detection_input.chw,
             detection_input.height as usize,
             detection_input.width as usize,
-        )?;
-        let map_height = det_dims[2];
-        let map_width = det_dims[3];
-        Ok(extract_bounding_boxes(
-            &probability_map,
-            DetectionShape::new(map_width, map_height, image.width(), image.height()),
-            &self.det_params,
-        ))
+            image.width(),
+            image.height(),
+        )
     }
 
     /// 构造检测输入张量、执行推理并复制输出数据。
@@ -171,36 +178,44 @@ impl EngineInner {
         chw: Vec<f32>,
         height: usize,
         width: usize,
-    ) -> Result<(Vec<usize>, Vec<f32>), ServiceError> {
-        let tensor = Tensor::from_array((vec![1_i64, 3, height as i64, width as i64], chw))
+        original_width: u32,
+        original_height: u32,
+    ) -> Result<Vec<DetectedBox>, ServiceError> {
+        let tensor = Tensor::from_shape(&[1, 3, height, width], &chw)
             .map_err(|error| inference_error("det_input", error))?;
         let mut sessions = self.lock_sessions();
         let outputs = sessions
             .det
-            .run(ort::inputs![tensor])
-            .map_err(|error| inference_error("det_run", error))?;
+            .run(tensor, height as u32, width as u32, "det_run")?;
         let output = outputs
-            .get("fetch_name_0")
+            .into_iter()
+            .next()
             .ok_or_else(|| missing_output_error("det_run", "fetch_name_0"))?;
-        let (shape, probability_map) = output
-            .try_extract_tensor::<f32>()
+        let probability_map = output
+            .to_plain_array_view::<f32>()
             .map_err(|error| inference_error("det_output", error))?;
-        if shape.len() != 4 {
+        let dimensions = output.shape().to_vec();
+        if dimensions.len() != 4 {
             return Err(ServiceError::InferenceError {
                 stage: "det_output".to_string(),
-                reason: format!("检测模型输出维度异常: {:?}", shape),
+                reason: format!("检测模型输出维度异常: {:?}", dimensions),
             });
         }
-        let dimensions = shape
-            .iter()
-            .map(|&value| {
-                usize::try_from(value).map_err(|_| ServiceError::InferenceError {
-                    stage: "det_output".to_string(),
-                    reason: format!("检测模型输出维度包含非法值: {value}"),
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((dimensions, probability_map.to_vec()))
+        let map_height = dimensions[2];
+        let map_width = dimensions[3];
+        let mut probability_copy = Vec::new();
+        let probability_map = match probability_map.as_slice() {
+            Some(slice) => slice,
+            None => {
+                probability_copy.extend(probability_map.iter().copied());
+                &probability_copy
+            }
+        };
+        Ok(extract_bounding_boxes(
+            probability_map,
+            DetectionShape::new(map_width, map_height, original_width, original_height),
+            &self.det_params,
+        ))
     }
 
     /// 逐框裁剪识别；单行失败只跳过该框并返回失败数量。
@@ -264,7 +279,7 @@ impl EngineInner {
 ///
 /// # Errors
 ///
-/// 当输入张量构造失败、ONNX Runtime 推理失败、输出名称缺失、输出张量解析失败，
+/// 当输入张量构造失败、模型推理失败、输出张量缺失或输出张量解析失败，
 /// 或输出维度不是 `[1, 序列长度, 类别数]` 时返回 [`ServiceError::InferenceError`]。
 impl EngineInner {
     /// 对单个文本框裁剪图执行一次识别推理，返回去空白后的文本与平均置信度。
@@ -281,20 +296,20 @@ impl EngineInner {
             return Ok(None);
         }
 
-        let rec_tensor =
-            Tensor::from_array((vec![1_i64, 3, rec_height as i64, rec_width as i64], chw))
-                .map_err(|error| inference_error("rec_input", error))?;
+        let rec_tensor = Tensor::from_shape(&[1, 3, rec_height as usize, rec_width as usize], &chw)
+            .map_err(|error| inference_error("rec_input", error))?;
 
         let mut sessions = self.lock_sessions();
         let rec_outputs = sessions
             .rec
-            .run(ort::inputs![rec_tensor])
-            .map_err(|error| inference_error("rec_run", error))?;
+            .run(rec_tensor, rec_height, rec_width, "rec_run")?;
         let rec_output = rec_outputs
-            .get("fetch_name_0")
+            .into_iter()
+            .next()
             .ok_or_else(|| missing_output_error("rec_run", "fetch_name_0"))?;
-        let (rec_shape, logits) = rec_output
-            .try_extract_tensor::<f32>()
+        let rec_shape = rec_output.shape().to_vec();
+        let logits = rec_output
+            .to_plain_array_view::<f32>()
             .map_err(|error| inference_error("rec_output", error))?;
 
         if rec_shape.len() != 3 {
@@ -304,8 +319,16 @@ impl EngineInner {
             });
         }
 
-        let sequence_len = rec_shape[1] as usize;
-        let class_count = rec_shape[2] as usize;
+        let sequence_len = rec_shape[1];
+        let class_count = rec_shape[2];
+        let mut logits_copy = Vec::new();
+        let logits = match logits.as_slice() {
+            Some(slice) => slice,
+            None => {
+                logits_copy.extend(logits.iter().copied());
+                &logits_copy
+            }
+        };
         let (text, confidence) = ctc_greedy_decode(logits, sequence_len, class_count, &self.dict);
         let text = text.trim().to_string();
         if text.is_empty() {
@@ -314,29 +337,6 @@ impl EngineInner {
 
         Ok(Some((text, confidence)))
     }
-}
-
-/// 构建单个 ONNX 推理会话。
-fn build_session(
-    env: &Environment,
-    model_path: &Path,
-    threads: usize,
-    stage: &str,
-) -> Result<Session, ServiceError> {
-    if !model_path.exists() {
-        return Err(ServiceError::ModelNotFound {
-            path: model_path.to_string_lossy().to_string(),
-        });
-    }
-
-    Session::builder(env)
-        .map_err(|error| inference_error(stage, error))?
-        .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)
-        .map_err(|error| inference_error(stage, error))?
-        .with_intra_threads(threads)
-        .map_err(|error| inference_error(stage, error))?
-        .commit_from_file(model_path)
-        .map_err(|error| inference_error(stage, error))
 }
 
 /// 从原图中裁剪文本框区域，并做边界裁剪保护。

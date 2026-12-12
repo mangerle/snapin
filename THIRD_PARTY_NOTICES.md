@@ -28,12 +28,12 @@ Snapin 的自有源代码以 [Apache License 2.0](LICENSE) 发布。本文件列
 
 模型文件仅用于本地文字检测与识别，不会上传用户截图。
 
-## ONNX Runtime
+## tract-onnx
 
-- 组件：系统提供的 `libonnxruntime1.23`（deb 包运行时依赖，不随仓库捆绑）
-- 版权：Copyright Microsoft Corporation
-- 许可：MIT License
-- 上游：<https://github.com/microsoft/onnxruntime>
+- 组件：纯 Rust ONNX 推理库
+- 版权：Copyright Sonos, Inc.
+- 许可：MIT OR Apache-2.0
+- 上游：<https://github.com/sonos/tract>
 
 ## Rust 依赖
 

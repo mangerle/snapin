@@ -137,7 +137,7 @@ mod tests {
             return;
         }
         if !crate::is_ocr_runtime_available() {
-            // 无系统 ONNX Runtime 的开发机允许跳过真实推理用例
+            // 无可用纯 Rust 推理运行时的构建允许跳过真实推理用例
             return;
         }
 

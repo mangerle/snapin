@@ -19,7 +19,7 @@ fn test_real_ppocrv6_assets_integrity_and_inference_pipeline() {
         return;
     }
     if !is_runtime_available() {
-        // 未安装系统 ONNX Runtime 时跳过真实推理，基础解析用例仍会执行
+        // 无可用模型时跳过真实推理，基础解析用例仍会执行
         return;
     }
 

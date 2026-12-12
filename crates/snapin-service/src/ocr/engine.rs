@@ -12,7 +12,7 @@ pub trait OcrEngine: Send + Sync {
     ///
     /// # Errors
     ///
-    /// 当 ONNX Runtime 未安装、模型文件缺失、推理会话执行失败或模型输出格式异常时返回
+    /// 当模型文件缺失、推理计划执行失败或模型输出格式异常时返回
     /// [`ServiceError::InferenceError`] 或 [`ServiceError::ModelNotFound`]。
     fn recognize(&self, image: &RgbaImage) -> Result<OcrResult, ServiceError>;
 }

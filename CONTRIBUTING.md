@@ -33,8 +33,6 @@ sudo apt-get install -y \
   pkg-config
 ```
 
-OCR 功能需要系统提供 `libonnxruntime1.23`，其余功能不依赖 OCR 运行时。
-
 ```bash
 git clone https://github.com/mangerle/snapin.git
 cd snapin

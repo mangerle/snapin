@@ -96,7 +96,6 @@ Snapin 是纯 Rust 打造的跨平台截图与贴图工具，支持 Linux、Wind
 - Wayland 会话，推荐 Ubuntu 24.04+ GNOME。
 - GNOME Shell 45 至 51（其他桌面环境可用 XDG Portal 截屏，但全局快捷键、托盘与窗口置顶可能不可用）。
 - systemd 用户会话与 XDG Desktop Portal。
-- OCR 需要系统安装 `libonnxruntime1.23`；deb 包已声明该依赖。
 - X11 会话未做适配，部分功能（如贴图真透明、窗口置顶）无法正常工作，不保证可用。
 
 ### Windows
@@ -320,7 +319,7 @@ gnome-extensions enable snapin@wangle
 ### OCR 提示模型缺失或无法初始化
 
 1. 确认 deb 包已安装模型：`ls /usr/share/snapin/models/ppocrv6`。
-2. 确认系统存在 ONNX Runtime：`ldconfig -p | grep onnxruntime`。
+2. 确认模型目录内检测、识别与字典文件完整。
 3. 如使用自定义模型，在设置页或 `config.toml` 的 `ocr.local.model_dir` 指定目录。
 
 ### 翻译失败
@@ -413,7 +412,7 @@ GUI 生命周期统一由常驻守护进程主线程的单一 winit 事件循环
 - 设置中心使用 [Slint](https://slint.dev)，依据
   [Slint Royalty-free Desktop, Mobile, and Web Applications License 2.0](LICENSES/LicenseRef-Slint-Royalty-free-2.0.md)
   使用；设置中心的“关于”页保留 `AboutSlint` 归属标识。
-- PP-OCRv6 模型、ONNX Runtime、Rust 依赖与图标等第三方组件声明见
+- PP-OCRv6 模型、tract-onnx、Rust 依赖与图标等第三方组件声明见
   [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)；Slint 归属说明见 [NOTICE](NOTICE)。
 
 Copyright 2026 wangle
