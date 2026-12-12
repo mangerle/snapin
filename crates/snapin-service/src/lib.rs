@@ -9,8 +9,7 @@ mod translate;
 
 pub use error::ServiceError;
 pub use ocr::{
-    is_runtime_available as is_ocr_runtime_available, load_character_dict, LocalOcrPaths,
-    LocalPpOcrEngine, OcrEngine, OcrResult, OcrTextBlock,
+    load_character_dict, LocalOcrPaths, LocalPpOcrEngine, OcrEngine, OcrResult, OcrTextBlock,
 };
 pub use translate::{
     create_translator, TranslateProvider as ServiceTranslateProvider, Translator, TranslatorOptions,
@@ -136,11 +135,6 @@ mod tests {
             // 模型文件尚不存在时安全返回
             return;
         }
-        if !crate::is_ocr_runtime_available() {
-            // 无可用纯 Rust 推理运行时的构建允许跳过真实推理用例
-            return;
-        }
-
         // 1. 验证路径自动探测
         let paths = LocalOcrPaths::discover_in_root(&model_dir).expect("应成功探测到模型结构");
         assert!(paths.rec_model.exists());

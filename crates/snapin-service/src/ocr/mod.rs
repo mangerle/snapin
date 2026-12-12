@@ -18,5 +18,4 @@ pub use image_ops::{
     preprocess_recognition_image, DetectionInput, PreprocessParams,
 };
 pub use local_engine::LocalPpOcrEngine;
-pub use tract_runtime::is_runtime_available;
 pub use types::{OcrResult, OcrTextBlock};

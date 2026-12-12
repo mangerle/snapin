@@ -2,9 +2,7 @@
 
 use image::RgbaImage;
 use snapin_render::text::{TextBoxOptions, TextRenderer};
-use snapin_service::ocr::{
-    is_runtime_available, load_character_dict, LocalOcrPaths, LocalPpOcrEngine, OcrEngine,
-};
+use snapin_service::ocr::{load_character_dict, LocalOcrPaths, LocalPpOcrEngine, OcrEngine};
 use std::path::Path;
 use tiny_skia::Pixmap;
 
@@ -18,11 +16,6 @@ fn test_real_ppocrv6_assets_integrity_and_inference_pipeline() {
         // 模型若未就绪则安全跳过，防止 CI 运行失败
         return;
     }
-    if !is_runtime_available() {
-        // 无可用模型时跳过真实推理，基础解析用例仍会执行
-        return;
-    }
-
     // 1. 验证模型路径自动探测与资产发现
     let paths = LocalOcrPaths::discover_in_root(&model_dir).expect("必须成功发现模型结构");
     assert!(

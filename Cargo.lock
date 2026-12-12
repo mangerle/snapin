@@ -6114,6 +6114,7 @@ dependencies = [
  "futures",
  "hmac",
  "image",
+ "libc",
  "md-5",
  "qrcode",
  "reqwest",

@@ -27,6 +27,10 @@ rust-version = "1.96"
 authors = ["wangle"]
 license = "Apache-2.0"
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
 
 [workspace.dependencies]
 # 内部子包只通过工作区路径引用，版本统一由 workspace.package.version 管理。

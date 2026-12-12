@@ -16,7 +16,7 @@ use super::image_ops::{
     estimate_dominant_background_color, get_contrasting_text_color, preprocess_detection_image,
     preprocess_recognition_image, PreprocessParams,
 };
-use super::tract_runtime::TractSession;
+use super::tract_runtime::{ParallelTractSession, TractSession};
 use super::types::{OcrResult, OcrTextBlock};
 use crate::error::ServiceError;
 use image::{imageops, RgbaImage};
@@ -28,8 +28,6 @@ use tract_onnx::prelude::Tensor;
 
 /// 检测输入尺寸变化较少，保留少量计划即可覆盖常见窗口尺寸。
 const DET_PLAN_CACHE_CAPACITY: usize = 8;
-/// 识别输入宽度随文本行变化，使用更大的有界缓存减少重复编译。
-const REC_PLAN_CACHE_CAPACITY: usize = 32;
 
 /// 本地 PP-OCR 推理引擎（内部共享会话，可安全克隆后跨线程传递）
 #[derive(Clone)]
@@ -47,7 +45,7 @@ struct EngineInner {
 
 struct OcrSessions {
     det: TractSession,
-    rec: TractSession,
+    rec: ParallelTractSession,
 }
 
 impl LocalPpOcrEngine {
@@ -59,23 +57,19 @@ impl LocalPpOcrEngine {
     pub fn new(custom_dir: Option<&Path>) -> Result<Self, ServiceError> {
         let paths = LocalOcrPaths::resolve_model_paths(custom_dir)?;
         let dict = load_character_dict(&paths.rec_config)?;
-        let threads = std::thread::available_parallelism()
+        let cpu_count = std::thread::available_parallelism()
             .map(|value| value.get())
             .unwrap_or(2)
-            .clamp(1, 4);
+            .clamp(1, 8);
+        let detection_threads = cpu_count.clamp(1, 4);
 
         let det = TractSession::load(
             &paths.det_model,
             DET_PLAN_CACHE_CAPACITY,
-            threads,
+            detection_threads,
             "det_session",
         )?;
-        let rec = TractSession::load(
-            &paths.rec_model,
-            REC_PLAN_CACHE_CAPACITY,
-            threads,
-            "rec_session",
-        )?;
+        let rec = ParallelTractSession::load(&paths.rec_model, cpu_count, "rec_session")?;
 
         tracing::info!(
             "已成功初始化本地 PP-OCR 引擎，检测模型: {:?}，识别模型: {:?}，字典规模: {} 字符",
@@ -218,17 +212,49 @@ impl EngineInner {
         ))
     }
 
-    /// 逐框裁剪识别；单行失败只跳过该框并返回失败数量。
+    /// 并行裁剪识别；单行失败只跳过该框并返回失败数量。
     fn recognize_boxes(
         &self,
         image: &RgbaImage,
         boxes: &[DetectedBox],
     ) -> (Vec<OcrTextBlock>, usize) {
-        let mut blocks = Vec::with_capacity(boxes.len());
         let mut skipped_lines = 0usize;
+        let mut prepared = Vec::with_capacity(boxes.len());
         for (index, detected) in boxes.iter().enumerate() {
-            match self.recognize_detected_box(image, index, detected) {
-                Ok(Some(block)) => blocks.push(block),
+            match self.prepare_recognition_line(image, index, detected) {
+                Ok(Some(line)) => prepared.push(line),
+                Ok(None) => {}
+                Err(error) => {
+                    skipped_lines += 1;
+                    tracing::warn!(
+                        "单行文本预处理失败，已跳过该行，文本框序号: {}，区域: {:?}，原因: {}",
+                        index,
+                        detected.bbox,
+                        error
+                    );
+                }
+            }
+        }
+        if prepared.is_empty() {
+            return (Vec::new(), skipped_lines);
+        }
+
+        let mut metadata = Vec::with_capacity(prepared.len());
+        let mut inputs = Vec::with_capacity(prepared.len());
+        for line in prepared {
+            metadata.push((line.index, line.detected));
+            inputs.push((line.tensor, line.height, line.width));
+        }
+        let outputs = {
+            let sessions = self.lock_sessions();
+            sessions.rec.run_batch(inputs, "rec_run")
+        };
+
+        let mut blocks = Vec::with_capacity(outputs.len());
+        for ((index, detected), output) in metadata.into_iter().zip(outputs) {
+            let decoded = output.and_then(|outputs| self.decode_recognition_output(outputs));
+            match decoded {
+                Ok(Some(block)) => blocks.push(self.build_text_block(image, detected, block)),
                 Ok(None) => {}
                 Err(error) => {
                     skipped_lines += 1;
@@ -244,13 +270,13 @@ impl EngineInner {
         (blocks, skipped_lines)
     }
 
-    /// 裁剪、方向校正并识别一个检测框，同时计算背景和前景色。
-    fn recognize_detected_box(
+    /// 裁剪并预处理一个检测框，生成可并行执行的识别输入。
+    fn prepare_recognition_line(
         &self,
         image: &RgbaImage,
-        _index: usize,
+        index: usize,
         detected: &DetectedBox,
-    ) -> Result<Option<OcrTextBlock>, ServiceError> {
+    ) -> Result<Option<PreparedRecognitionLine>, ServiceError> {
         let Some(cropped) = crop_box(image, detected.bbox) else {
             return Ok(None);
         };
@@ -259,51 +285,27 @@ impl EngineInner {
         } else {
             cropped
         };
-        let Some((text, confidence)) = self.recognize_text_line(&cropped)? else {
-            return Ok(None);
-        };
-        let bg_color = estimate_dominant_background_color(image, detected.bbox);
-        let text_color = get_contrasting_text_color(bg_color);
-        let mut block = OcrTextBlock::new(text, detected.bbox, detected.polygon, confidence);
-        block.bg_color = bg_color;
-        block.text_color = text_color;
-        Ok(Some(block))
-    }
-}
-
-/// 对单个文本框裁剪图执行一次识别推理，返回去空白后的文本与平均置信度。
-///
-/// 返回 `Ok(None)` 表示预处理后没有可用像素或解码结果为空，属于可正常跳过的
-/// 情况；返回 `Err` 表示本次推理在输入构造、执行或输出解析环节失败，由调用方
-/// 决定是否降级。
-///
-/// # Errors
-///
-/// 当输入张量构造失败、模型推理失败、输出张量缺失或输出张量解析失败，
-/// 或输出维度不是 `[1, 序列长度, 类别数]` 时返回 [`ServiceError::InferenceError`]。
-impl EngineInner {
-    /// 对单个文本框裁剪图执行一次识别推理，返回去空白后的文本与平均置信度。
-    ///
-    /// 预处理与张量构造在锁外完成，锁只覆盖单次识别推理与 CTC 解码；
-    /// 这样逐行识别不会在整张图的生命周期内独占会话，其他 OCR 任务可以穿插执行。
-    fn recognize_text_line(
-        &self,
-        cropped: &RgbaImage,
-    ) -> Result<Option<(String, f32)>, ServiceError> {
-        let (chw, rec_width, rec_height) =
-            preprocess_recognition_image(cropped, &self.rec_preprocess);
+        let (chw, width, height) = preprocess_recognition_image(&cropped, &self.rec_preprocess);
         if chw.is_empty() {
             return Ok(None);
         }
-
-        let rec_tensor = Tensor::from_shape(&[1, 3, rec_height as usize, rec_width as usize], &chw)
+        let tensor = Tensor::from_shape(&[1, 3, height as usize, width as usize], &chw)
             .map_err(|error| inference_error("rec_input", error))?;
+        Ok(Some(PreparedRecognitionLine {
+            index,
+            detected: *detected,
+            tensor,
+            width,
+            height,
+        }))
+    }
 
-        let mut sessions = self.lock_sessions();
-        let rec_outputs = sessions
-            .rec
-            .run(rec_tensor, rec_height, rec_width, "rec_run")?;
-        let rec_output = rec_outputs
+    /// 将识别模型输出解码为文本与平均置信度。
+    fn decode_recognition_output(
+        &self,
+        outputs: Vec<Tensor>,
+    ) -> Result<Option<(String, f32)>, ServiceError> {
+        let rec_output = outputs
             .into_iter()
             .next()
             .ok_or_else(|| missing_output_error("rec_run", "fetch_name_0"))?;
@@ -311,7 +313,6 @@ impl EngineInner {
         let logits = rec_output
             .to_plain_array_view::<f32>()
             .map_err(|error| inference_error("rec_output", error))?;
-
         if rec_shape.len() != 3 {
             return Err(ServiceError::InferenceError {
                 stage: "rec_output".to_string(),
@@ -331,12 +332,32 @@ impl EngineInner {
         };
         let (text, confidence) = ctc_greedy_decode(logits, sequence_len, class_count, &self.dict);
         let text = text.trim().to_string();
-        if text.is_empty() {
-            return Ok(None);
-        }
-
-        Ok(Some((text, confidence)))
+        Ok((!text.is_empty()).then_some((text, confidence)))
     }
+
+    /// 将识别文本与框选区域颜色信息组合成 UI 文本块。
+    fn build_text_block(
+        &self,
+        image: &RgbaImage,
+        detected: DetectedBox,
+        (text, confidence): (String, f32),
+    ) -> OcrTextBlock {
+        let bg_color = estimate_dominant_background_color(image, detected.bbox);
+        let text_color = get_contrasting_text_color(bg_color);
+        let mut block = OcrTextBlock::new(text, detected.bbox, detected.polygon, confidence);
+        block.bg_color = bg_color;
+        block.text_color = text_color;
+        block
+    }
+}
+
+/// 单行识别任务的预处理结果。
+struct PreparedRecognitionLine {
+    index: usize,
+    detected: DetectedBox,
+    tensor: Tensor,
+    width: u32,
+    height: u32,
 }
 
 /// 从原图中裁剪文本框区域，并做边界裁剪保护。
