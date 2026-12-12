@@ -120,7 +120,6 @@ pub(crate) async fn prepare_snipper_launch(
             post_action: request.post_action,
             desktop: services.desktop(),
             media: services.media(),
-            recorder: services.recorder(),
         },
     })
 }
@@ -213,12 +212,6 @@ pub(crate) async fn handle_snipper_outcome(
             if config.output.notify_on_save {
                 let message = format!("选区图像已保存至: {}", path.display());
                 notify_or_debug("Snapin 截图已保存", &message).await;
-            }
-        }
-        SnipperOutcome::RecordingSaved(path) => {
-            if config.output.notify_on_save {
-                let message = format!("屏幕录制已保存至: {}", path.display());
-                notify_or_debug("Snapin 屏幕录制已保存", &message).await;
             }
         }
         SnipperOutcome::Pinned(item) => {

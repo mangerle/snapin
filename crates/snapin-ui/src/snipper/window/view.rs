@@ -11,21 +11,14 @@
 
 use super::event_dispatcher::{SnipperDispatchContext, SnipperEventDispatcher};
 use super::events::SnipperState;
-use super::jobs::{
-    handle_job_outcome, LongCaptureEventSink, LongCaptureWorker, SnipperJobKind, SnipperJobRuntime,
-    SnipperJobSink,
-};
+use super::jobs::{handle_job_outcome, SnipperJobKind, SnipperJobRuntime, SnipperJobSink};
 use super::presenter::{SnipperPresenter, SnipperPresenterInit};
-use super::state::{clamp_window_rect, RecordingTransition};
+use super::state::clamp_window_rect;
 use super::types::{SnipMode, SnipperLaunch, SnipperOutcome, SnipperRuntime};
 use crate::error::UiError;
-use crate::ports::{
-    ClipboardEventSink, ClipboardJobId, ClipboardResult, PortError, RecordingEvent,
-    RecordingEventSink, ScreenCaptureEventSink,
-};
+use crate::ports::{ClipboardEventSink, ClipboardJobId, ClipboardResult, PortError};
 use crate::snipper::selection::{Rect, SelectionState};
 use image::RgbaImage;
-use snapin_render::ThumbnailRenderSpec;
 use std::sync::Arc;
 #[cfg(target_os = "windows")]
 use winit::dpi::PhysicalPosition;
@@ -42,14 +35,8 @@ pub struct SnipperViewInit {
     pub launch: SnipperLaunch,
     /// 媒体任务完成回传。
     pub job_sink: SnipperJobSink,
-    /// 录屏状态回传。
-    pub recording_sink: RecordingEventSink,
     /// 剪贴板任务完成回传。
     pub clipboard_events: ClipboardEventSink,
-    /// 长截图抓屏完成回传。
-    pub screen_capture_events: ScreenCaptureEventSink,
-    /// 长截图后台分析与缩略图降采样完成回传。
-    pub long_capture_events: LongCaptureEventSink,
 }
 
 /// 全屏截图覆盖层视图。
@@ -58,9 +45,6 @@ pub struct SnipperView {
     pub(super) presenter: SnipperPresenter,
     pub(super) state: SnipperState,
     pub(super) bg_image: RgbaImage,
-    pub(super) long_capture_worker: LongCaptureWorker,
-    pub(super) last_scheduled_thumb: Option<(u64, ThumbnailRenderSpec)>,
-    pub(super) last_installed_thumb_gen: u64,
 }
 
 impl SnipperView {
@@ -73,10 +57,7 @@ impl SnipperView {
         let SnipperViewInit {
             launch,
             job_sink,
-            recording_sink,
             clipboard_events,
-            screen_capture_events,
-            long_capture_events,
         } = init;
         let SnipperLaunch {
             bg_image,
@@ -101,9 +82,7 @@ impl SnipperView {
             mode,
             screen_size: (screen_w, screen_h),
             job_sink,
-            recording_sink,
             clipboard_events,
-            screen_capture_events,
         });
         super::apply_ui_scale(&window, &mut state, screen_w, screen_h);
 
@@ -113,9 +92,6 @@ impl SnipperView {
             presenter,
             state,
             bg_image,
-            long_capture_worker: LongCaptureWorker::new(long_capture_events),
-            last_scheduled_thumb: None,
-            last_installed_thumb_gen: 0,
         })
     }
 }
@@ -131,12 +107,16 @@ fn create_overlay_window(
     screen_w: u32,
     screen_h: u32,
 ) -> Result<Arc<Window>, UiError> {
+    // Windows 的 DWM 分层窗口与 softbuffer 不是可靠组合：一旦开启 transparent，
+    // 未被像素完全覆盖的区域会按预乘 Alpha 合成，表现为覆盖层整体发黑或出现黑边。
+    // 覆盖层本身是铺满整屏的不透明矩形，无需透明能力，故仅在非 Windows 平台开启。
     let attributes = Window::default_attributes()
         .with_title("Snapin")
         .with_decorations(false)
         .with_window_level(WindowLevel::AlwaysOnTop)
-        .with_content_protected(true)
-        .with_transparent(true);
+        .with_content_protected(true);
+    #[cfg(not(target_os = "windows"))]
+    let attributes = attributes.with_transparent(true);
     let attributes = configure_overlay_bounds(attributes, screen_origin, screen_w, screen_h);
     let window = window_target
         .create_window(attributes)
@@ -216,9 +196,7 @@ struct SnipperStateInit {
     mode: SnipMode,
     screen_size: (u32, u32),
     job_sink: SnipperJobSink,
-    recording_sink: RecordingEventSink,
     clipboard_events: ClipboardEventSink,
-    screen_capture_events: ScreenCaptureEventSink,
 }
 
 /// 根据启动参数构建截图交互状态。
@@ -229,9 +207,7 @@ fn build_initial_state(init: SnipperStateInit) -> SnipperState {
         mode,
         screen_size: (screen_w, screen_h),
         job_sink,
-        recording_sink,
         clipboard_events,
-        screen_capture_events,
     } = init;
     let mut state = SnipperState::from_config(runtime.config, mode, runtime.desktop);
     state.session.post_action = runtime.post_action;
@@ -254,11 +230,8 @@ fn build_initial_state(init: SnipperStateInit) -> SnipperState {
         state.set_status_message(snapin_foundation::i18n::tr("单击复制颜色，Esc 取消"));
     }
 
-    state.session.recorder = runtime.recorder;
-    state.session.recording_events = recording_sink;
     state.jobs.runtime = Some(Arc::new(SnipperJobRuntime::new(runtime.media, job_sink)));
     state.jobs.clipboard_events = clipboard_events;
-    state.jobs.screen_capture_events = screen_capture_events;
     state
 }
 
@@ -270,9 +243,6 @@ impl SnipperView {
 
     /// 处理一个属于本窗口的 winit 事件。
     pub fn dispatch(&mut self, event: WindowEvent) {
-        if let Some(session) = self.state.long_capture.as_mut() {
-            session.async_thumbnail_enabled = true;
-        }
         SnipperEventDispatcher::dispatch(
             event,
             SnipperDispatchContext {
@@ -282,7 +252,6 @@ impl SnipperView {
                 bg_image: &mut self.bg_image,
             },
         );
-        self.schedule_desired_long_capture_thumbnail();
     }
 
     /// 处理媒体任务完成事件。
@@ -307,120 +276,18 @@ impl SnipperView {
         self.state.handle_clipboard_finished(job_id, result);
     }
 
-    /// 处理录制后台状态。
-    pub fn handle_recording_event(&mut self, event: RecordingEvent) {
-        let message = match &event {
-            RecordingEvent::Warning { message } => Some(message.clone()),
-            RecordingEvent::Failed { message } => Some(message.clone()),
-            _ => None,
-        };
-        if event == RecordingEvent::Started {
-            self.state.clear_status_message();
-        }
-        let transition = self
-            .state
-            .recording
-            .as_mut()
-            .map(|session| session.handle_event(event));
-        match transition {
-            Some(RecordingTransition::Finished(_path)) => self.state.clear_status_message(),
-            Some(RecordingTransition::Cancelled) => {
-                self.state.recording = None;
-            }
-            Some(RecordingTransition::Restart) => {
-                let region = self
-                    .state
-                    .recording
-                    .as_ref()
-                    .and_then(|session| session.region());
-                if let (Some(session), Some(region)) = (self.state.recording.as_mut(), region) {
-                    if let Err(error) = session.start(region) {
-                        self.state.set_status_message(error.message);
-                    }
-                }
-            }
-            Some(RecordingTransition::Updated) => {}
-            None => {}
-        }
-        if let Some(message) = message {
-            self.state
-                .set_status_message(snapin_foundation::i18n::tr(&message).to_string());
-        }
-    }
-
     /// 取出会话结果；存在结果时会取消仍在执行的后台任务。
     pub fn take_outcome(&mut self) -> Option<SnipperOutcome> {
         let outcome = self.state.session.outcome.take();
         if outcome.is_some() {
             self.state.cancel_pending_job();
-            if let Some(session) = self.state.recording.as_mut() {
-                session.cancel();
-            }
         }
         outcome
     }
 
-    /// 推进录制中的单调时钟秒表；返回显示秒数是否变化。
-    pub fn refresh_recording_elapsed(&mut self, now: std::time::Instant) -> bool {
-        self.state
-            .recording
-            .as_mut()
-            .is_some_and(|session| session.refresh_recording_elapsed(now))
-    }
-
-    /// 当前阶段是否需要周期性 UI 唤醒。
-    ///
-    /// 录制中用于独立刷新秒表，结果页用于推进内嵌预览；暂停和编码收尾阶段无需
-    /// 保持高频唤醒，以降低常驻事件循环负载。
-    pub fn needs_periodic_ui_tick(&self) -> bool {
-        let recording_needs = self.state.recording.as_ref().is_some_and(|session| {
-            matches!(
-                session.status(),
-                super::state::RecordingStatus::Active | super::state::RecordingStatus::Completed
-            )
-        });
-        let auto_scroll_needs = self.state.long_capture.as_ref().is_some_and(|session| {
-            session.is_capturing && !session.is_editing && session.is_auto_scrolling()
-        });
-        recording_needs || auto_scroll_needs
-    }
-
-    /// 推进结果页内嵌预览；返回是否需要重绘。
-    pub fn advance_recording_preview(&mut self, now: std::time::Instant) -> bool {
-        let changed = self
-            .state
-            .recording
-            .as_mut()
-            .is_some_and(|session| session.advance_preview(now));
-        if changed {
-            if let Some(session) = self.state.recording.as_ref() {
-                tracing::trace!("录屏预览已推进到第 {} 帧", session.preview_frame_index());
-            }
-        }
-        changed
-    }
-
     /// 返回覆盖层下一次必须主动重绘的时刻。
     pub fn next_redraw_deadline(&self) -> Option<std::time::Instant> {
-        let preview = self
-            .state
-            .recording
-            .as_ref()
-            .and_then(super::state::RecordingSession::preview_deadline);
-        let auto_scroll = self
-            .state
-            .long_capture
-            .as_ref()
-            .filter(|session| session.is_capturing && !session.is_editing)
-            .and_then(|session| session.auto_scroll_deadline());
-        [
-            self.presenter.present_retry_deadline(),
-            preview,
-            auto_scroll,
-        ]
-        .into_iter()
-        .flatten()
-        .min()
+        self.presenter.present_retry_deadline()
     }
 
     /// 请求重绘。
@@ -431,9 +298,6 @@ impl SnipperView {
     /// 事件循环退出前取消后台任务并关闭 IME。
     pub fn cancel(&mut self) {
         self.state.cancel_pending_job();
-        if let Some(session) = self.state.recording.as_mut() {
-            session.cancel();
-        }
         self.state.jobs.pending_clipboard = None;
         self.window.set_ime_allowed(false);
     }

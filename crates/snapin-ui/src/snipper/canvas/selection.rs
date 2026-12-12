@@ -29,27 +29,6 @@ impl<'a> SnipperCanvas<'a> {
         }
     }
 
-    /// 将结果页的低分辨率预览帧缩放绘制到锁定选区内。
-    pub(super) fn draw_recording_preview(
-        &self,
-        pixmap: &mut PixmapMut,
-        rect: &Rect,
-        preview: &Pixmap,
-    ) {
-        if preview.width() == 0 || preview.height() == 0 || rect.width <= 0.0 || rect.height <= 0.0
-        {
-            return;
-        }
-        let scale_x = rect.width / preview.width() as f32;
-        let scale_y = rect.height / preview.height() as f32;
-        let transform = Transform::from_scale(scale_x, scale_y).post_translate(rect.x, rect.y);
-        let paint = PixmapPaint {
-            quality: FilterQuality::Bicubic,
-            ..PixmapPaint::default()
-        };
-        pixmap.draw_pixmap(0, 0, preview.as_ref(), &paint, transform, None);
-    }
-
     /// 绘制窗口截图悬停高亮：只画主题色边框，不显示缩放锚点
     pub(super) fn render_window_hover_border(&self, pixmap: &mut PixmapMut, rect: &Rect) {
         let Some(skia_rect) = SkiaRect::from_xywh(rect.x, rect.y, rect.width, rect.height) else {

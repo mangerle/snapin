@@ -26,10 +26,6 @@ pub fn handle_mouse_button(
     if let Some(handled) = super::ocr::handle_ocr_overlay_press(state, &event) {
         return handled;
     }
-    if let Some(handled) = super::recording::handle_recording_button(state, event) {
-        return handled;
-    }
-
     if button == MouseButton::Left {
         let hit_region = state
             .ocr
@@ -68,11 +64,7 @@ pub fn handle_mouse_button(
 
     match button_state {
         ElementState::Pressed => handle_left_press(state, cx, cy, original_rgba),
-        ElementState::Released => {
-            let handled = handle_left_release(state, cx, cy, original_rgba);
-            state.sync_recording_overlay();
-            handled
-        }
+        ElementState::Released => handle_left_release(state, cx, cy, original_rgba),
     }
 }
 
@@ -108,21 +100,11 @@ fn handle_locked_press(
     pointer: Point,
     original_rgba: &RgbaImage,
 ) -> bool {
-    // 长截图非编辑态仅允许交互专用控制条，或（仅当已暂停时）调整选区范围。
-    if let Some(handled) =
-        super::long_capture::handle_non_editing_press(state, rect, pointer, original_rgba)
-    {
-        return handled;
-    }
-
-    // 录屏状态下普通截图工具栏只保留状态但不可见，必须彻底禁用其命中路由，
-    // 否则漏出录屏栏的点击会重复进入“屏幕录制”动作并造成界面循环。
-    if state.recording.is_none()
-        && state
-            .editor
-            .annotation
-            .toolbar
-            .contains_point(pointer.x, pointer.y)
+    if state
+        .editor
+        .annotation
+        .toolbar
+        .contains_point(pointer.x, pointer.y)
     {
         return super::toolbar_action::handle_toolbar_press(
             state,
@@ -148,18 +130,14 @@ fn handle_locked_press(
     state.editor.annotation.toolbar.clear_sub_focus();
 
     // 若当前正在输入文字且点击落在输入框内，将光标定位到点击字符并保留会话
-    if state.can_interact_annotation_at(pointer.x, pointer.y) {
-        let (ax, ay) = state.annotation_point(pointer.x, pointer.y);
-        if let Some(session) = &mut state.editor.annotation.active_text_input {
-            if session.contains_screen_point(ax, ay, 1.0) {
-                let shift = state.viewport.modifiers.shift_key();
-                session.set_cursor_from_screen_point(ax, ay, shift, 1.0);
-                state.editor.annotation.is_selecting_text = true;
-                return true;
-            }
+    if let Some(session) = &mut state.editor.annotation.active_text_input {
+        if session.contains_screen_point(pointer.x, pointer.y, 1.0) {
+            let shift = state.viewport.modifiers.shift_key();
+            session.set_cursor_from_screen_point(pointer.x, pointer.y, shift, 1.0);
+            state.editor.annotation.is_selecting_text = true;
+            return true;
         }
     }
-    let had_active_text = state.editor.annotation.active_text_input.is_some();
     commit_active_text_input(state);
 
     if let Some(handled) =
@@ -167,18 +145,11 @@ fn handle_locked_press(
     {
         return handled;
     }
-    if state.can_adjust_selection() {
-        if let Some(handle) = selection_handle_at(state, rect, pointer.x, pointer.y) {
-            return begin_selection_resize(state, handle);
-        }
+    if let Some(handle) = selection_handle_at(state, rect, pointer.x, pointer.y) {
+        return begin_selection_resize(state, handle);
     }
     if rect.contains(pointer.x, pointer.y) {
-        return handle_inside_selection_press(state, rect, pointer.x, pointer.y, had_active_text);
-    }
-    if state.phase().is_long_capture() {
-        let had_selection = state.editor.selected_annotation.is_some();
-        crate::snipper::window::annotation_edit::clear(state);
-        return had_active_text || had_selection;
+        return handle_inside_selection_press(state, rect, pointer.x, pointer.y);
     }
     reset_selection_from_canvas(state, pointer.x, pointer.y);
     true
@@ -225,20 +196,10 @@ pub(super) fn begin_selection_move(state: &mut SnipperState, rect: Rect, cx: f32
 }
 
 /// 处理选区内部的橡皮擦、绘制工具或整体拖动。
-fn handle_inside_selection_press(
-    state: &mut SnipperState,
-    rect: Rect,
-    cx: f32,
-    cy: f32,
-    had_active_text: bool,
-) -> bool {
-    let had_selection = state.editor.selected_annotation.is_some();
+fn handle_inside_selection_press(state: &mut SnipperState, rect: Rect, cx: f32, cy: f32) -> bool {
     if state.editor.annotation.toolbar.active_tool.is_some() {
         crate::snipper::window::annotation_edit::clear(state);
-        if !state.can_interact_annotation_at(cx, cy) {
-            return had_active_text || had_selection;
-        }
-        let (ax, ay) = state.annotation_point(cx, cy);
+        let (ax, ay) = (cx, cy);
         if state.editor.annotation.toolbar.active_tool == Some(Tool::Eraser) {
             return eraser::handle_press(state, ax, ay);
         }
@@ -253,9 +214,6 @@ fn handle_inside_selection_press(
         return true;
     }
     crate::snipper::window::annotation_edit::clear(state);
-    if !state.can_adjust_selection() {
-        return had_active_text || had_selection;
-    }
     begin_selection_move(state, rect, cx, cy)
 }
 
@@ -290,17 +248,6 @@ pub(super) fn handle_left_release(
     state.editor.annotation.is_selecting_text = false;
     if was_selecting {
         return true;
-    }
-
-    // 控制栏拖动与缩略图拖拽只更新对应位置，不能落入选区拖动或标注提交分支。
-    if let Some(session) = state.long_capture.as_mut() {
-        if session.end_toolbar_drag() {
-            return true;
-        }
-        if session.is_dragging_thumbnail {
-            session.is_dragging_thumbnail = false;
-            return true;
-        }
     }
 
     // 标注拖动或手柄拉伸结束：编辑结果已实时写入历史栈，直接消费本次释放
@@ -395,12 +342,11 @@ fn finish_locked_selection(
     release: &PointerRelease<'_>,
 ) -> bool {
     // 若释放位置在工具栏区域内，清理暂存点并直接拦截，避免误提交标注
-    if state.recording.is_none()
-        && state
-            .editor
-            .annotation
-            .toolbar
-            .contains_point(release.cx, release.cy)
+    if state
+        .editor
+        .annotation
+        .toolbar
+        .contains_point(release.cx, release.cy)
     {
         state.editor.annotation.stroke.points.clear();
         return true;
@@ -410,7 +356,7 @@ fn finish_locked_selection(
         finish_locked_drag(state, rect, release);
         return true;
     }
-    let release_point = clamped_release_point(state, release.cx, release.cy);
+    let release_point = clamped_release_point(release.cx, release.cy);
     if state.editor.annotation.toolbar.active_tool == Some(Tool::Eraser) {
         return eraser::handle_release(state, release_point.x, release_point.y);
     }
@@ -430,13 +376,9 @@ fn finish_locked_selection(
     false
 }
 
-/// 解析释放点坐标：长图编辑态夹取到当前可视长图区域并映射到长画布坐标。
-fn clamped_release_point(state: &SnipperState, cx: f32, cy: f32) -> Point {
-    state
-        .long_canvas_space()
-        .map_or(Point::new(cx, cy), |space| {
-            space.clamp_screen_to_canvas(cx, cy)
-        })
+/// 解析释放点坐标。
+fn clamped_release_point(cx: f32, cy: f32) -> Point {
+    Point::new(cx, cy)
 }
 
 /// 完成选区整体移动或手柄缩放后的落点保存。

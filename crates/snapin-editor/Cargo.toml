@@ -9,7 +9,6 @@ description = "Snapin 通用标注交互引擎：工具栏、参数调控面板�
 
 [dependencies]
 snapin-annotation.workspace = true
-snapin-config.workspace = true
 snapin-foundation.workspace = true
 snapin-render.workspace = true
 tiny-skia.workspace = true

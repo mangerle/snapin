@@ -28,18 +28,11 @@ struct OverlaySnapshot {
     magnifier_signature: MagnifierSignature,
 }
 
-/// 结果页当前预览帧的 Tiny-Skia 缓存。
-struct PreviewFrameCache {
-    artifact_ptr: usize,
-    frame_index: usize,
-    pixmap: Pixmap,
-}
-
 mod support;
 
 #[cfg(test)]
 pub use support::create_dimmed_pixmap_fast;
-use support::{create_base_pixmap, magnifier_signature, update_dimmed_region_fast};
+use support::{create_base_pixmap, magnifier_signature};
 
 /// 截图全屏窗口呈现器：管理帧缓冲区与 ARGB8888 共享内存表面呈现。
 pub struct SnipperPresenter {
@@ -48,8 +41,6 @@ pub struct SnipperPresenter {
     render_pixmap: Pixmap,
     /// 上一帧光标覆盖层快照；为空表示下一帧必须全量重绘
     overlay: Option<OverlaySnapshot>,
-    /// 当前结果预览帧缓存，避免每次重绘都复制缩略图像素。
-    preview_cache: Option<PreviewFrameCache>,
 }
 
 /// 截图呈现器初始化参数。
@@ -93,7 +84,6 @@ impl SnipperPresenter {
             base_bg,
             render_pixmap,
             overlay: None,
-            preview_cache: None,
         })
     }
 
@@ -152,51 +142,6 @@ impl SnipperPresenter {
         Ok(())
     }
 
-    /// 用新的完整屏幕帧替换预计算底图，并强制下一帧全量重绘。
-    ///
-    /// 长截图每次滚动抓屏后都需要同步显示当前底层画面，否则选区会停留在旧快照，
-    /// 用户无法判断目标应用是否已滚动到期望位置。只替换底图而不重建表面，
-    /// 避免高频抓屏时反复分配窗口帧缓冲。
-    ///
-    /// # Errors
-    ///
-    /// 新底图尺寸与灰度蒙层分配失败时返回 [`UiError::PixmapAlloc`]。
-    pub fn replace_background(
-        &mut self,
-        bg_image: &RgbaImage,
-        dimmed: bool,
-    ) -> Result<(), UiError> {
-        let width = self.render_pixmap.width();
-        let height = self.render_pixmap.height();
-        self.base_bg = create_base_pixmap(bg_image, width, height, dimmed)?;
-        self.overlay = None;
-        Ok(())
-    }
-
-    /// 仅局部更新预计算底图中指定矩形边界（例如长截图锁定选区内部），避免每次滚动全屏暗化。
-    ///
-    /// 若分辨率发生变化，则自动回退到全量 [`Self::replace_background`]。
-    ///
-    /// # Errors
-    ///
-    /// 尺寸变更后重分配全屏底图失败时返回 [`UiError::PixmapAlloc`]。
-    pub fn update_background_region(
-        &mut self,
-        bg_image: &RgbaImage,
-        region: &Rect,
-        dimmed: bool,
-    ) -> Result<(), UiError> {
-        let width = self.render_pixmap.width();
-        let height = self.render_pixmap.height();
-        if self.base_bg.width() != bg_image.width() || self.base_bg.height() != bg_image.height() {
-            return self.replace_background(bg_image, dimmed);
-        }
-        let bounds = region.to_pixel_bounds(width, height);
-        update_dimmed_region_fast(&mut self.base_bg, bg_image, bounds, dimmed);
-        self.overlay = None;
-        Ok(())
-    }
-
     /// 执行全屏离屏光栅化并将成果绘制呈现至物理屏幕表面。
     ///
     /// 空闲态（未选区）下光标移动只改动放大镜、悬停边框与状态提示，
@@ -238,13 +183,7 @@ impl SnipperPresenter {
 
     /// 全量重绘：恢复底图后绘制全部图层，并记录可供下一次增量复用的覆盖层快照。
     fn render_full(&mut self, state: &mut SnipperState, bg_image: &RgbaImage) {
-        self.sync_preview_cache(state);
-        let mut canvas = Self::build_canvas(
-            &self.base_bg,
-            state,
-            bg_image,
-            self.preview_cache.as_ref().map(|cache| &cache.pixmap),
-        );
+        let mut canvas = Self::build_canvas(&self.base_bg, state, bg_image);
         {
             let mut pixmap_mut = self.render_pixmap.as_mut();
             canvas.render(&mut pixmap_mut);
@@ -277,7 +216,7 @@ impl SnipperPresenter {
 
     /// 悬停区域未变化时只重绘边框、放大镜与状态提示。
     fn redraw_incremental_overlay(&mut self, state: &mut SnipperState, bg_image: &RgbaImage) {
-        let canvas = Self::build_canvas(&self.base_bg, state, bg_image, None);
+        let canvas = Self::build_canvas(&self.base_bg, state, bg_image);
         let mut pixmap_mut = self.render_pixmap.as_mut();
         canvas.render_idle_overlay(&mut pixmap_mut, false);
         canvas.render_status_message(&mut pixmap_mut);
@@ -370,7 +309,6 @@ impl SnipperPresenter {
         base_bg: &'a Pixmap,
         state: &'a mut SnipperState,
         bg_image: &'a RgbaImage,
-        recording_preview: Option<&'a Pixmap>,
     ) -> SnipperCanvas<'a> {
         let pending_stroke = state
             .editor
@@ -412,53 +350,7 @@ impl SnipperPresenter {
             qr_codes: state.ocr.qr_result.as_deref(),
             ocr_menu: state.ocr.menu.as_ref(),
             ocr_editor: state.ocr.editor.as_ref(),
-            recording: state.recording.as_ref(),
-            recording_preview,
-            long_capture: state.long_capture.as_mut(),
         }
-    }
-
-    /// 同步结果页当前预览帧到可绘制的 Tiny-Skia 位图缓存。
-    fn sync_preview_cache(&mut self, state: &SnipperState) {
-        let Some(session) = state.recording.as_ref() else {
-            self.preview_cache = None;
-            return;
-        };
-        let Some(artifact) = session.artifact() else {
-            self.preview_cache = None;
-            return;
-        };
-        let Some(frame) = session.preview_frame() else {
-            self.preview_cache = None;
-            return;
-        };
-        let artifact_ptr = std::sync::Arc::as_ptr(&artifact.preview_frames) as usize;
-        let frame_index = session.preview_frame_index();
-        if self.preview_cache.as_ref().is_some_and(|cache| {
-            cache.artifact_ptr == artifact_ptr && cache.frame_index == frame_index
-        }) {
-            return;
-        }
-        let Ok(decoded) = image::load_from_memory(&frame.data) else {
-            tracing::warn!(
-                "解码录屏预览帧失败，预览尺寸: {}x{}",
-                frame.width,
-                frame.height
-            );
-            self.preview_cache = None;
-            return;
-        };
-        let rgba = decoded.to_rgba8();
-        let Some(mut pixmap) = Pixmap::new(rgba.width(), rgba.height()) else {
-            self.preview_cache = None;
-            return;
-        };
-        pixmap.data_mut().copy_from_slice(rgba.as_raw());
-        self.preview_cache = Some(PreviewFrameCache {
-            artifact_ptr,
-            frame_index,
-            pixmap,
-        });
     }
 
     /// 按当前状态记录光标覆盖层快照；非空闲态返回 None，强制下一帧全量重绘。

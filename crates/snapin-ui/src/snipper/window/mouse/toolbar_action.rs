@@ -22,14 +22,12 @@ pub fn dispatch_toolbar_action(
             let changed = state.editor.annotations.undo();
             // 历史变化后让新的文档最后一条接管可编辑权，避免选中停留在已被撤销的索引上。
             super::super::annotation_edit::select_latest(state);
-            state.sync_recording_overlay();
             changed
         }
         ToolbarAction::MouseThrough => true,
         ToolbarAction::Redo => {
             let changed = state.editor.annotations.redo();
             super::super::annotation_edit::select_latest(state);
-            state.sync_recording_overlay();
             changed
         }
         ToolbarAction::Copy => {
@@ -60,16 +58,7 @@ pub fn dispatch_toolbar_action(
             super::super::actions::handle_action_translate(state, original_rgba);
             true
         }
-        ToolbarAction::ScreenRecording => {
-            super::super::actions::handle_action_start_recording(state, original_rgba);
-            true
-        }
-        ToolbarAction::LongCapture => {
-            super::super::actions::handle_action_long_capture(state, original_rgba);
-            true
-        }
         ToolbarAction::Close => {
-            state.abort_long_capture();
             state.viewport.selection = SelectionState::Idle;
             state.session.outcome = Some(SnipperOutcome::Cancelled);
             true
@@ -77,7 +66,6 @@ pub fn dispatch_toolbar_action(
         ToolbarAction::ClearAnnotations => {
             state.editor.annotations.clear();
             state.editor.selected_annotation = None;
-            state.sync_recording_overlay();
             true
         }
     }
@@ -86,9 +74,9 @@ pub fn dispatch_toolbar_action(
 /// 处理文字工具点击选区开启输入
 pub fn handle_text_tool_click(state: &mut SnipperState, cx: f32, cy: f32) -> bool {
     if let SelectionState::Locked { rect, .. } = &state.viewport.selection {
-        if rect.contains(cx, cy) && state.can_interact_annotation_at(cx, cy) {
+        if rect.contains(cx, cy) {
             commit_active_text_input(state);
-            let pos = state.annotation_point(cx, cy);
+            let pos = (cx, cy);
             let c = state.editor.annotation.toolbar.sub_options.color;
             let rgba = (
                 (c.red() * 255.0).round() as u8,

@@ -177,9 +177,6 @@ pub(crate) fn handle_workspace_about_to_wait(runtime: &mut WorkspaceRuntime) -> 
     let now = Instant::now();
     let mut earliest: Option<Instant> = None;
     if let Some(view) = runtime.snipper.as_mut() {
-        if view.advance_recording_preview(now) {
-            view.request_redraw();
-        }
         if let Some(deadline) = view.next_redraw_deadline() {
             if deadline <= now {
                 view.request_redraw();

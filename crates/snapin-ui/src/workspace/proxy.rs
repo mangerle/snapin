@@ -5,12 +5,11 @@ use crate::model::PasterItem;
 use crate::model::{GroupId, PasterId};
 use crate::ports::{
     ClipboardJobId, ClipboardResult, ClipboardTarget, JobId, MediaJobOutcome, PasterJobKind,
-    PortError, RecordingEvent,
+    PortError,
 };
-use crate::snipper::window::jobs::{LongCaptureAsyncEvent, SnipperJobKind};
+use crate::snipper::window::jobs::SnipperJobKind;
 use crate::snipper::SnipperLaunch;
 use async_trait::async_trait;
-use image::RgbaImage;
 use snapin_config::config::Config;
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
@@ -26,13 +25,6 @@ pub enum PasterAppEvent {
     OpenPaster(PasterItem),
     /// 在同一事件循环中打开全屏截图覆盖层
     OpenSnipper(Box<SnipperLaunch>),
-    /// 截图覆盖层录屏状态更新
-    SnipperRecordingEvent {
-        /// 录制后台状态
-        event: RecordingEvent,
-    },
-    /// 录屏秒表与结果页内嵌预览的定时推进信号
-    SnipperUiTick,
     /// 截图覆盖层媒体任务完成
     SnipperJobFinished {
         /// 执行器分配的任务 ID
@@ -41,18 +33,6 @@ pub enum PasterAppEvent {
         kind: SnipperJobKind,
         /// 任务结果
         outcome: MediaJobOutcome,
-    },
-    /// 截图覆盖层异步抓屏完成；请求标识用于丢弃会话重建后的陈旧结果。
-    SnipperScreenCaptured {
-        /// 截图会话分配的抓屏请求标识
-        request_id: u64,
-        /// 完整屏幕帧或可展示的中文错误
-        result: Result<RgbaImage, PortError>,
-    },
-    /// 截图覆盖层长截图后台分析与缩略图降采样完成回传。
-    SnipperLongCaptureEvent {
-        /// 后台异步工作结果
-        event: LongCaptureAsyncEvent,
     },
     /// 批量切换当前分组内所有贴图的显隐状态
     ToggleVisibility,

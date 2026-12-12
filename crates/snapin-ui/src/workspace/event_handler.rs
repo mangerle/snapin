@@ -8,8 +8,7 @@ use super::proxy::{PasterAppEvent, WorkspaceStatus};
 use super::window_builder::create_new_paster_window;
 use super::WorkspaceRuntime;
 use crate::model::GroupId;
-use crate::ports::ScreenCaptureEventSink;
-use crate::snipper::window::jobs::{LongCaptureEventSink, SnipperJobSink};
+use crate::snipper::window::jobs::SnipperJobSink;
 use crate::snipper::window::{SnipperView, SnipperViewInit};
 use crate::snipper::SnipperOutcome;
 use snapin_config::config::Config;
@@ -47,15 +46,6 @@ pub(crate) fn handle_workspace_user_event(
             job_id,
             result,
         } => handle_clipboard_finished(target, job_id, result, runtime),
-        PasterAppEvent::SnipperRecordingEvent { event } => {
-            if let Some(view) = runtime.snipper.as_mut() {
-                view.handle_recording_event(event);
-                view.request_redraw();
-            }
-            sync_snipper_ui_ticker(runtime);
-            finish_snipper_if_ready(runtime);
-        }
-        PasterAppEvent::SnipperUiTick => handle_snipper_ui_tick(runtime),
         PasterAppEvent::SnipperJobFinished {
             job_id,
             kind,
@@ -66,19 +56,6 @@ pub(crate) fn handle_workspace_user_event(
                 view.request_redraw();
             }
             finish_snipper_if_ready(runtime);
-        }
-        PasterAppEvent::SnipperScreenCaptured { request_id, result } => {
-            if let Some(view) = runtime.snipper.as_mut() {
-                view.handle_screen_capture_finished(request_id, result);
-                view.request_redraw();
-            }
-            sync_snipper_ui_ticker(runtime);
-        }
-        PasterAppEvent::SnipperLongCaptureEvent { event } => {
-            if let Some(view) = runtime.snipper.as_mut() {
-                view.handle_long_capture_event(event);
-            }
-            sync_snipper_ui_ticker(runtime);
         }
         PasterAppEvent::HostWake => {
             if let Some(on_host_wake) = runtime.on_host_wake.as_mut() {
@@ -212,7 +189,6 @@ fn open_snipper(
         launch.runtime.desktop,
         runtime.wayland_clipboard.as_ref(),
     );
-    runtime.ui_ticker = None;
     if let Some(mut previous) = runtime.snipper.take() {
         previous.cancel();
         tracing::warn!("已有截图覆盖层未结束，已取消旧会话并打开新会话");
@@ -221,9 +197,6 @@ fn open_snipper(
     // EventLoopProxy 在 macOS 上为 Send 但不是 Sync；媒体任务线程需要共享回调，
     // 因此用短临界区互斥锁包裹代理，既满足跨线程约束又只在投递结果时短暂持锁。
     let event_proxy = Arc::new(Mutex::new(runtime.event_proxy.clone()));
-    let capture_proxy = event_proxy.clone();
-    let recording_proxy = event_proxy.clone();
-    let long_capture_proxy = event_proxy.clone();
     let sink: SnipperJobSink = Arc::new(move |job_id, kind, outcome| {
         let proxy = event_proxy
             .lock()
@@ -235,31 +208,10 @@ fn open_snipper(
         });
     });
 
-    let recording_sink: crate::ports::RecordingEventSink = Arc::new(move |event| {
-        let proxy = recording_proxy
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _ = proxy.send_event(PasterAppEvent::SnipperRecordingEvent { event });
-    });
-    let screen_capture_events: ScreenCaptureEventSink = Arc::new(move |request_id, result| {
-        let proxy = capture_proxy
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _ = proxy.send_event(PasterAppEvent::SnipperScreenCaptured { request_id, result });
-    });
-    let long_capture_events: LongCaptureEventSink = Arc::new(move |event| {
-        let proxy = long_capture_proxy
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _ = proxy.send_event(PasterAppEvent::SnipperLongCaptureEvent { event });
-    });
     let init = SnipperViewInit {
         launch,
         job_sink: sink,
-        recording_sink,
         clipboard_events: runtime.clipboard_events.clone(),
-        screen_capture_events,
-        long_capture_events,
     };
     match SnipperView::new(elwt, init) {
         Ok(view) => {
@@ -285,41 +237,7 @@ pub(crate) fn finish_snipper_if_ready(runtime: &mut WorkspaceRuntime) {
     if let Some(mut view) = runtime.snipper.take() {
         view.cancel();
     }
-    runtime.ui_ticker = None;
     notify_snipper_finished(runtime, outcome);
-}
-
-/// 推进录制秒表或结果页预览，并同步受管定时线程的生命周期。
-fn handle_snipper_ui_tick(runtime: &mut WorkspaceRuntime) {
-    let now = std::time::Instant::now();
-    let mut redraw = false;
-    if let Some(view) = runtime.snipper.as_mut() {
-        redraw |= view.refresh_recording_elapsed(now);
-        redraw |= view.advance_recording_preview(now);
-        redraw |= view.tick_long_capture_auto_scroll(now);
-    }
-    if redraw {
-        if let Some(view) = runtime.snipper.as_ref() {
-            view.request_redraw();
-        }
-    }
-    sync_snipper_ui_ticker(runtime);
-}
-
-/// 根据当前录屏阶段启动或回收秒表与预览定时线程。
-fn sync_snipper_ui_ticker(runtime: &mut WorkspaceRuntime) {
-    let should_run = runtime
-        .snipper
-        .as_ref()
-        .is_some_and(SnipperView::needs_periodic_ui_tick);
-    match (should_run, runtime.ui_ticker.is_some()) {
-        (true, false) => match super::RecordingUiTicker::start(runtime.event_proxy.clone()) {
-            Ok(ticker) => runtime.ui_ticker = Some(ticker),
-            Err(error) => tracing::warn!("{error}"),
-        },
-        (false, true) => runtime.ui_ticker = None,
-        (true, true) | (false, false) => {}
-    }
 }
 
 /// 投递截图结果；回调由应用层负责转换为有界通道消息。
@@ -343,7 +261,6 @@ pub(crate) fn handle_workspace_window_event(
         if let Some(view) = runtime.snipper.as_mut() {
             view.dispatch(event);
         }
-        sync_snipper_ui_ticker(runtime);
         finish_snipper_if_ready(runtime);
         return;
     }

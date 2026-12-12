@@ -6,156 +6,11 @@ use super::jobs::SnipperJobKind;
 use crate::ports::MediaJob;
 use crate::snipper::selection::{Rect, SelectionState};
 use image::{GenericImageView, RgbaImage};
-use snapin_annotation::{AnnotationHistory, AnnotationShape};
 use snapin_render::{pixmap_into_rgba_image, rgba_image_to_pixmap};
 
 mod pin;
 pub use pin::handle_action_pin;
 pub(crate) use pin::{build_pin_item, evaluate_pin_size_policy, PinSizeDecision};
-
-/// 标注脏矩形安全扩边（覆盖粗描边、箭头翼展、文字阴影与抗锯齿溢出）。
-const ANNOTATION_DIRTY_PADDING: f32 = 32.0;
-
-/// 收集互不相交的标注脏矩形；存在全局图元（如聚光灯）时返回 `None` 以回退整图合成。
-fn collect_disjoint_dirty_rects(
-    annotations: &AnnotationHistory,
-    canvas_width: u32,
-    canvas_height: u32,
-) -> Option<Vec<(u32, u32, u32, u32)>> {
-    if canvas_width == 0 || canvas_height == 0 {
-        return Some(Vec::new());
-    }
-    let max_x = canvas_width as f32;
-    let max_y = canvas_height as f32;
-    let mut rects: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(annotations.undo_stack().len());
-    for shape in annotations.undo_stack() {
-        if matches!(shape, AnnotationShape::Spotlight(_)) {
-            return None;
-        }
-        let bounds = shape.bounds()?;
-        let x0 = (bounds.x - ANNOTATION_DIRTY_PADDING)
-            .floor()
-            .clamp(0.0, max_x) as u32;
-        let y0 = (bounds.y - ANNOTATION_DIRTY_PADDING)
-            .floor()
-            .clamp(0.0, max_y) as u32;
-        let x1 = (bounds.x + bounds.width + ANNOTATION_DIRTY_PADDING)
-            .ceil()
-            .clamp(0.0, max_x) as u32;
-        let y1 = (bounds.y + bounds.height + ANNOTATION_DIRTY_PADDING)
-            .ceil()
-            .clamp(0.0, max_y) as u32;
-        if x1 > x0 && y1 > y0 {
-            rects.push((x0, y0, x1, y1));
-        }
-    }
-
-    // 合并存在交集的脏矩形，确保互不相交，避免半透明图元在重叠区被二次回放叠加
-    let mut i = 0;
-    while i < rects.len() {
-        let mut merged_any = false;
-        let mut j = i + 1;
-        while j < rects.len() {
-            let a = rects[i];
-            let b = rects[j];
-            let intersects = a.0 < b.2 && a.2 > b.0 && a.1 < b.3 && a.3 > b.1;
-            if intersects {
-                rects[i] = (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3));
-                rects.swap_remove(j);
-                merged_any = true;
-            } else {
-                j += 1;
-            }
-        }
-        if !merged_any {
-            i += 1;
-        }
-    }
-
-    Some(
-        rects
-            .into_iter()
-            .map(|(x0, y0, x1, y1)| (x0, y0, x1 - x0, y1 - y0))
-            .collect(),
-    )
-}
-
-/// 全图或大面积标注分条带合成时的单条带最大跨度（像素），控制瞬时 `Pixmap` 内存峰值。
-const FULL_REPLAY_STRIP_SPAN: u32 = 1024;
-
-/// 将 `long_canvas` 的指定矩形区域合成标注后写入 `output` 对应位置。
-fn replay_region_into_output(
-    output: &mut RgbaImage,
-    long_canvas: &RgbaImage,
-    annotations: &AnnotationHistory,
-    (bx, by, bw, bh): (u32, u32, u32, u32),
-) -> Option<()> {
-    let cw = long_canvas.width();
-    let sub_image = long_canvas.view(bx, by, bw, bh).to_image();
-    let mut sub_pixmap = rgba_image_to_pixmap(&sub_image)?;
-    annotations.replay_with_offset(&mut sub_pixmap.as_mut(), -(bx as f32), -(by as f32));
-    let rendered = pixmap_into_rgba_image(sub_pixmap)?;
-    let out_stride = (cw as usize).saturating_mul(4);
-    let src_stride = (bw as usize).saturating_mul(4);
-    let out_raw = output.as_mut();
-    let src_raw = rendered.as_raw();
-    let dst_x_off = (bx as usize).saturating_mul(4);
-    for row in 0..(bh as usize) {
-        let src_start = row * src_stride;
-        let dst_start = ((by as usize) + row) * out_stride + dst_x_off;
-        out_raw[dst_start..dst_start + src_stride]
-            .copy_from_slice(&src_raw[src_start..src_start + src_stride]);
-    }
-    Some(())
-}
-
-/// 将长截图画布与矢量标注局部合成，避免整图多次连续拷贝引发双倍/三倍内存峰值。
-fn compose_long_capture_annotations(
-    long_canvas: &RgbaImage,
-    annotations: &AnnotationHistory,
-) -> Option<RgbaImage> {
-    let (cw, ch) = long_canvas.dimensions();
-    if cw == 0 || ch == 0 {
-        return Some(long_canvas.clone());
-    }
-    let total_pixels = u64::from(cw).saturating_mul(u64::from(ch));
-    let Some(dirty_rects) = collect_disjoint_dirty_rects(annotations, cw, ch) else {
-        // 存在聚光灯等依赖整图坐标系的全局遮罩时，必须整图单次合成以保证蒙层与边界完整
-        let mut pixmap = rgba_image_to_pixmap(long_canvas)?;
-        annotations.replay_all(&mut pixmap.as_mut());
-        return pixmap_into_rgba_image(pixmap);
-    };
-    let dirty_pixels: u64 = dirty_rects
-        .iter()
-        .map(|(_, _, w, h)| u64::from(*w).saturating_mul(u64::from(*h)))
-        .sum();
-
-    let mut output = long_canvas.clone();
-    // 常规标注铺满面积较大（> 65%）时按条带流式合成，避免整图分配第二份完整 Pixmap
-    if dirty_pixels.saturating_mul(100) > total_pixels.saturating_mul(65) {
-        if ch >= cw {
-            let mut y = 0u32;
-            while y < ch {
-                let bh = FULL_REPLAY_STRIP_SPAN.min(ch - y);
-                replay_region_into_output(&mut output, long_canvas, annotations, (0, y, cw, bh))?;
-                y += bh;
-            }
-        } else {
-            let mut x = 0u32;
-            while x < cw {
-                let bw = FULL_REPLAY_STRIP_SPAN.min(cw - x);
-                replay_region_into_output(&mut output, long_canvas, annotations, (x, 0, bw, ch))?;
-                x += bw;
-            }
-        }
-        return Some(output);
-    }
-
-    for region in dirty_rects {
-        replay_region_into_output(&mut output, long_canvas, annotations, region)?;
-    }
-    Some(output)
-}
 
 /// 裁剪当前选区图像并合成已绘制的矢量标注
 pub fn crop_selection_image(
@@ -165,14 +20,6 @@ pub fn crop_selection_image(
     // 提交未完成的标注或文字输入
     super::annotation_builder::commit_annotation(state);
     super::events::commit_active_text_input(state);
-
-    if let Some(session) = &state.long_capture {
-        let long_canvas = session.stitcher.canvas();
-        if !state.editor.annotations.can_undo() {
-            return Some(long_canvas.clone());
-        }
-        return compose_long_capture_annotations(long_canvas, &state.editor.annotations);
-    }
 
     if let SelectionState::Locked { rect, .. } = &state.viewport.selection {
         let (px, py, pw, ph) = rect.to_pixel_bounds(original_rgba.width(), original_rgba.height());
@@ -281,37 +128,13 @@ pub fn handle_action_save_beautified(state: &mut SnipperState, original_rgba: &R
 
 /// 取色器单击：读取光标处像素，按用户设置的格式复制颜色并退出。
 pub fn handle_action_pick_color(state: &mut SnipperState, original_rgba: &RgbaImage) {
-    if state.long_capture.as_ref().is_some_and(|s| !s.is_editing) {
-        return;
-    }
     state.clear_status_message();
     let text = color_text_at_cursor(state, original_rgba);
     state.submit_clipboard_text(text.clone(), SnipperClipboardAction::PickColor(text));
 }
 
-/// 读取光标位置颜色并按当前取色格式输出；长图编辑态自动映射视口滚动偏移，坐标越界时夹取边缘。
+/// 读取光标位置颜色并按当前取色格式输出；坐标越界时夹取边缘。
 fn color_text_at_cursor(state: &SnipperState, img: &RgbaImage) -> String {
-    if let (Some(session), SelectionState::Locked { rect, .. }) =
-        (&state.long_capture, &state.viewport.selection)
-    {
-        let canvas = session.stitcher.canvas();
-        if canvas.width() > 0 && canvas.height() > 0 {
-            let (ox, oy) = session.effective_viewport_offset(
-                rect.width.round().max(1.0) as u32,
-                rect.height.round().max(1.0) as u32,
-            );
-            let cx = (state.viewport.cursor_pos.0 as f32 - rect.x + ox as f32).round() as i32;
-            let cy = (state.viewport.cursor_pos.1 as f32 - rect.y + oy as f32).round() as i32;
-            let px = cx.clamp(0, canvas.width().saturating_sub(1) as i32) as u32;
-            let py = cy.clamp(0, canvas.height().saturating_sub(1) as i32) as u32;
-            let pixel = canvas.get_pixel(px, py);
-            return state
-                .viewport
-                .magnifier
-                .format
-                .format_color(pixel[0], pixel[1], pixel[2]);
-        }
-    }
     let px =
         (state.viewport.cursor_pos.0 as i32).clamp(0, img.width().saturating_sub(1) as i32) as u32;
     let py =
@@ -336,9 +159,6 @@ pub fn handle_action_ocr_edit(state: &mut SnipperState, original_rgba: &RgbaImag
 
 /// 按目标交互模式提交同一个 OCR 媒体任务。
 fn dispatch_ocr_job(state: &mut SnipperState, original_rgba: &RgbaImage, kind: SnipperJobKind) {
-    if state.long_capture.as_ref().is_some_and(|s| !s.is_editing) {
-        return;
-    }
     state.clear_status_message();
     if state.has_pending_job() {
         state.set_status_message(snapin_foundation::i18n::tr("请等待当前任务完成"));
@@ -368,9 +188,6 @@ fn dispatch_ocr_job(state: &mut SnipperState, original_rgba: &RgbaImage, kind: S
 
 /// 执行智能打码 OCR，完成后先进入遮挡样式预览。
 pub fn handle_action_redact(state: &mut SnipperState, original_rgba: &RgbaImage) {
-    if state.long_capture.is_some() {
-        return;
-    }
     state.clear_status_message();
     if state.has_pending_job() {
         state.set_status_message(snapin_foundation::i18n::tr("请等待当前任务完成"));
@@ -393,9 +210,6 @@ pub fn handle_action_redact(state: &mut SnipperState, original_rgba: &RgbaImage)
 
 /// 识别选区中的全部二维码，并将首个结果复制到剪贴板。
 pub fn handle_action_qr(state: &mut SnipperState, original_rgba: &RgbaImage) {
-    if state.long_capture.as_ref().is_some_and(|s| !s.is_editing) {
-        return;
-    }
     state.clear_status_message();
     if state.has_pending_job() {
         state.set_status_message(snapin_foundation::i18n::tr("请等待当前任务完成"));
@@ -464,9 +278,6 @@ fn dispatch_job_at(
 }
 /// 执行选区截图原位翻译替换
 pub fn handle_action_translate(state: &mut SnipperState, original_rgba: &RgbaImage) {
-    if state.long_capture.is_some() {
-        return;
-    }
     state.clear_status_message();
     if state.has_pending_job() {
         state.set_status_message(snapin_foundation::i18n::tr("请等待当前任务完成"));
@@ -500,83 +311,5 @@ pub fn handle_action_translate(state: &mut SnipperState, original_rgba: &RgbaIma
     );
 }
 
-/// 开启长截图滚动拼接模式
-pub fn handle_action_long_capture(state: &mut SnipperState, original_rgba: &RgbaImage) {
-    if state.recording.is_some() {
-        state.set_status_message(snapin_foundation::i18n::tr(
-            "请先结束屏幕录制，再进入长截图",
-        ));
-        return;
-    }
-    if state.long_capture.is_some() {
-        state.set_status_message(snapin_foundation::i18n::tr("长截图已在进行中"));
-        return;
-    }
-    state.clear_status_message();
-    let (px, py, pw, ph) = match &state.viewport.selection {
-        SelectionState::Locked { rect, .. } => {
-            rect.to_pixel_bounds(original_rgba.width(), original_rgba.height())
-        }
-        _ => return,
-    };
-    if pw < 10 || ph < 10 {
-        state.set_status_message(snapin_foundation::i18n::tr("选区过小，无法进入长截图"));
-        return;
-    }
-
-    // 进入长截图前彻底清空普通截图阶段遗留的标注草稿、工具激活状态与默认工具栏扩展项。
-    state.editor.annotation.active_text_input = None;
-    state.editor.annotation.is_selecting_text = false;
-    state.editor.annotation.stroke.clear();
-    state.editor.annotation.toolbar.active_tool = None;
-    state.editor.annotation.toolbar.sub_rect = None;
-    state.editor.annotation.toolbar.restore_default_items();
-    state.editor.selected_annotation = None;
-    state.editor.annotation_drag = None;
-    state.editor.annotations.clear();
-
-    let first_frame = original_rgba.view(px, py, pw, ph).to_image();
-    state.long_capture = Some(super::state::LongCaptureSession::new(first_frame));
-    state.set_status_message(snapin_foundation::i18n::tr(
-        "长截图录制中：在选区内滚动鼠标自动拼接",
-    ));
-}
-
 #[cfg(test)]
 mod tests;
-
-/// 从当前锁定选区进入屏幕录制工具栏。
-///
-/// 打开工具栏时不会立即采集，用户可以继续微调选区，再点击红色录制按钮提交后台任务。
-/// 录制区域会向下取整为偶数像素，保证 OpenH264 的 YUV420 输入满足宽高整除约束。
-pub fn handle_action_start_recording(state: &mut SnipperState, original_rgba: &RgbaImage) {
-    if state.recording.is_some() {
-        return;
-    }
-    if state.long_capture.is_some() {
-        state.set_status_message(snapin_foundation::i18n::tr(
-            "请先完成或关闭长截图，再开始屏幕录制",
-        ));
-        return;
-    }
-    state.clear_status_message();
-    let (_, _, pw, ph) = match &state.viewport.selection {
-        SelectionState::Locked { rect, .. } => {
-            rect.to_pixel_bounds(original_rgba.width(), original_rgba.height())
-        }
-        _ => return,
-    };
-    let width = pw & !1;
-    let height = ph & !1;
-    if width < 2 || height < 2 {
-        state.set_status_message(snapin_foundation::i18n::tr("选区过小，无法开始屏幕录制"));
-        return;
-    }
-    state.recording = Some(super::state::RecordingSession::new(
-        state.session.recorder.clone(),
-        state.session.recording_events.clone(),
-    ));
-    state.set_status_message(snapin_foundation::i18n::tr(
-        "屏幕录制工具栏已打开，点击录制按钮开始",
-    ));
-}

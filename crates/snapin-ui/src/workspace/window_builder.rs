@@ -71,7 +71,7 @@ pub(crate) fn create_new_paster_window(
 
 /// 计算并夹紧新贴图窗口的初始物理尺寸，同时回写贴图初始显示倍率。
 ///
-/// 无论贴图来源是普通截屏、长截图还是导入，都确保底层物理窗口与帧缓冲不超出当前所在显示器
+/// 无论贴图来源是普通截屏还是导入，都确保底层物理窗口与帧缓冲不超出当前所在显示器
 /// 视口安全阈值以及图形表面单边上限，防止创建超大透明窗口引发 Wayland/X11/GPU 崩溃。
 fn clamp_initial_paster_size(item: &mut PasterItem, elwt: &ActiveEventLoop) -> (u32, u32) {
     let (mon_w, mon_h) = target_monitor_dimensions(item.position, elwt);

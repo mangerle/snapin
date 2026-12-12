@@ -153,17 +153,6 @@ impl AnnotationHistory {
         shape
     }
 
-    /// 整体平移当前文档与重做栈中的所有标注图元坐标，保持长图首端扩展/裁剪后的坐标一致性。
-    pub fn translate_all(&mut self, dx: f32, dy: f32) {
-        if dx == 0.0 && dy == 0.0 {
-            return;
-        }
-        self.document.translate_all(dx, dy);
-        for shape in &mut self.redo_stack {
-            shape.translate(dx, dy);
-        }
-    }
-
     /// 清空所有标注历史。
     pub fn clear(&mut self) {
         self.document.clear();

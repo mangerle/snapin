@@ -6,9 +6,7 @@
 use super::events::SnipperState;
 pub use crate::editor::annotation_builder::AnnotationDraftParams;
 
-pub use crate::editor::annotation_builder::{
-    build_shape, render_draft_preview, render_draft_preview_offset,
-};
+pub use crate::editor::annotation_builder::{build_shape, render_draft_preview};
 
 /// 从当前截图会话状态中提取草稿参数。
 pub fn draft_params_from_state<'a>(state: &'a SnipperState) -> Option<AnnotationDraftParams<'a>> {
@@ -31,7 +29,6 @@ pub fn commit_annotation(state: &mut SnipperState) {
         if let Some(shape) = build_shape(&params) {
             state.editor.annotations.push(shape);
             super::annotation_edit::select_latest(state);
-            state.sync_recording_overlay();
         }
     }
     state.editor.annotation.stroke.points.clear();

@@ -3,16 +3,10 @@
 use super::cursor::refresh_cursor;
 use super::events::handle_key_input;
 use super::events::SnipperState;
-use super::mouse::{
-    handle_cursor_move, handle_mouse_button, handle_mouse_wheel, resolve_long_capture_wheel_delta,
-};
+use super::mouse::{handle_cursor_move, handle_mouse_button, handle_mouse_wheel};
 use super::presenter::SnipperPresenter;
 use super::types::SnipperOutcome;
-use crate::ports::LongCaptureFrameRequest;
-use crate::snipper::selection::SelectionState;
 use image::RgbaImage;
-use snapin_foundation::i18n::tr;
-use std::time::Instant;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{Ime, WindowEvent};
 use winit::window::Window;
@@ -54,18 +48,8 @@ impl SnipperEventDispatcher {
                 context.state.viewport.modifiers = modifiers.state();
             }
             WindowEvent::CloseRequested => {
-                context.state.abort_long_capture();
                 context.state.cancel_pending_job();
-                let completed_path = context
-                    .state
-                    .recording
-                    .as_ref()
-                    .and_then(|session| session.artifact())
-                    .map(|artifact| artifact.path.clone());
-                context.state.session.outcome = Some(
-                    completed_path
-                        .map_or(SnipperOutcome::Cancelled, SnipperOutcome::RecordingSaved),
-                );
+                context.state.session.outcome = Some(SnipperOutcome::Cancelled);
             }
             _ => {}
         }
@@ -95,23 +79,13 @@ fn handle_resize(context: &mut SnipperDispatchContext<'_>, size: PhysicalSize<u3
     context.window.request_redraw();
 }
 
-/// 执行一帧渲染并记录呈现失败；若存在等待穿透提交的长截图抓屏请求，则在表面提交后立即派发。
+/// 执行一帧渲染并记录呈现失败。
 fn render_frame(context: &mut SnipperDispatchContext<'_>) {
     if let Err(error) = context
         .presenter
         .render_and_present(context.state, context.bg_image)
     {
         tracing::error!("向屏幕刷新帧缓冲失败: {error}");
-    }
-    if let Some((request_id, request)) = context.state.jobs.take_passthrough_capture() {
-        if context.state.jobs.is_active_screen_capture(request_id) {
-            submit_long_capture_frame_or_recover(
-                context.window,
-                context.state,
-                request_id,
-                request,
-            );
-        }
     }
 }
 
@@ -142,130 +116,9 @@ fn handle_cursor_position(
 
 /// 处理鼠标滚轮并请求重绘。
 fn handle_wheel(context: &mut SnipperDispatchContext<'_>, delta: winit::event::MouseScrollDelta) {
-    let capturing_long = context
-        .state
-        .long_capture
-        .as_ref()
-        .is_some_and(|session| session.is_capturing && !session.is_editing);
-    if !handle_mouse_wheel(context.state, delta) {
-        return;
-    }
-    if capturing_long {
-        let mut wheel_overflowed = false;
-        if let Some(session) = context.state.long_capture.as_mut() {
-            if let Some(wheel_delta) = resolve_long_capture_wheel_delta(session.direction, delta) {
-                session.enqueue_wheel_delta(wheel_delta);
-                wheel_overflowed = session.take_wheel_overflowed();
-            }
-        }
-        let dispatched = dispatch_pending_long_capture_frame(
-            context.window,
-            context.state,
-            context.bg_image.dimensions(),
-        );
-        if wheel_overflowed {
-            context
-                .state
-                .set_status_message(tr("滚动过快，已限流等待拼接对齐"));
-            if !dispatched {
-                context.window.request_redraw();
-            }
-        }
-    } else {
+    if handle_mouse_wheel(context.state, delta) {
         context.window.request_redraw();
     }
-}
-
-/// 若长截图处于可捕获状态且无在途抓屏请求，从滚轮蓄水池/自动节拍中取出一批增量并触发底层滚动抓屏。
-pub(super) fn dispatch_pending_long_capture_frame(
-    window: &Window,
-    state: &mut SnipperState,
-    bg_dims: (u32, u32),
-) -> bool {
-    if state.jobs.has_pending_screen_capture() {
-        return false;
-    }
-    let Some(wheel_delta) = state
-        .long_capture
-        .as_mut()
-        .filter(|session| session.is_capturing && !session.is_editing)
-        .and_then(|session| session.take_ready_dispatch_delta(Instant::now()))
-    else {
-        return false;
-    };
-    let Some(request_id) = state.jobs.begin_screen_capture() else {
-        return false;
-    };
-    let (focus_point, selection_bounds) = match state.viewport.selection {
-        SelectionState::Locked { rect, .. } => {
-            let focus = Some((rect.x + rect.width * 0.5, rect.y + rect.height * 0.5));
-            let bounds = rect.to_pixel_bounds(bg_dims.0, bg_dims.1);
-            let region = (bounds.2 > 0 && bounds.3 > 0).then_some(bounds);
-            (focus, region)
-        }
-        _ => (None, None),
-    };
-
-    tracing::debug!(
-        "启动长截图滚动抓屏，请求序号: {request_id}，滚动增量: ({:.3}, {:.3})，锚点: {:?}，选区: {:?}",
-        wheel_delta.x,
-        wheel_delta.y,
-        focus_point,
-        selection_bounds
-    );
-    let desktop = state.session.desktop.clone();
-    let has_wheel_injection =
-        wheel_delta.x.abs() > f32::EPSILON || wheel_delta.y.abs() > f32::EPSILON;
-    let mut request = LongCaptureFrameRequest::new(wheel_delta, focus_point);
-    if let Some(bounds) = selection_bounds {
-        request = request.with_selection_bounds(bounds);
-    }
-
-    if desktop.long_capture_requires_window_hide() {
-        window.set_visible(false);
-    } else if has_wheel_injection {
-        if let Err(error) = window.set_cursor_hittest(false) {
-            tracing::debug!("禁用覆盖层指针命中失败，回退隐藏窗口: {error}");
-            window.set_visible(false);
-        } else {
-            // Wayland wl_surface.set_input_region 属于双缓冲状态，需等 RedrawRequested 完成
-            // 表面提交后再派发滚轮与抓屏任务，彻底消除“空输入区尚未生效即注入滚轮”的竞态。
-            state.jobs.stage_passthrough_capture(request_id, request);
-            window.request_redraw();
-            return true;
-        }
-    }
-    submit_long_capture_frame_or_recover(window, state, request_id, request)
-}
-
-/// 真正向桌面端口提交长截图滚轮抓屏任务，失败时负责恢复覆盖层可见性、命中与焦点。
-fn submit_long_capture_frame_or_recover(
-    window: &Window,
-    state: &mut SnipperState,
-    request_id: u64,
-    request: LongCaptureFrameRequest,
-) -> bool {
-    let screen_capture_events = state.jobs.screen_capture_events.clone();
-    let submitted = state.session.desktop.capture_long_capture_frame(
-        request,
-        Box::new(move |result| screen_capture_events(request_id, result)),
-    );
-    if let Err(error) = submitted {
-        state.jobs.finish_screen_capture(request_id);
-        if let Some(session) = state.long_capture.as_mut() {
-            session.stop_auto_scroll();
-        }
-        let _ = window.set_cursor_hittest(true);
-        if !window.is_visible().unwrap_or(false) {
-            window.set_visible(true);
-        }
-        window.focus_window();
-        tracing::warn!("提交长截图抓屏任务失败，请求序号: {request_id}，原因: {error}");
-        state.set_status_message(format!("提交长截图抓屏任务失败: {error}"));
-        window.request_redraw();
-        return false;
-    }
-    true
 }
 
 /// 处理鼠标按键并请求重绘。
@@ -276,11 +129,6 @@ fn handle_pointer_button(
 ) {
     let need_redraw = handle_mouse_button(context.state, button, button_state, context.bg_image);
     if need_redraw {
-        dispatch_pending_long_capture_frame(
-            context.window,
-            context.state,
-            context.bg_image.dimensions(),
-        );
         context.window.request_redraw();
     }
 }
@@ -294,11 +142,6 @@ fn handle_keyboard(context: &mut SnipperDispatchContext<'_>, key_event: &winit::
         context.bg_image,
     );
     if need_redraw {
-        dispatch_pending_long_capture_frame(
-            context.window,
-            context.state,
-            context.bg_image.dimensions(),
-        );
         context.window.request_redraw();
     }
 }

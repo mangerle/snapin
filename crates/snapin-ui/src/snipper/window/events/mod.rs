@@ -2,13 +2,12 @@
 
 use super::actions::{handle_action_copy, handle_action_pin, handle_action_save};
 use super::clipboard::SnipperClipboardAction;
-pub use super::state::{commit_active_text_input, SnipperPhase, SnipperState};
+pub use super::state::{commit_active_text_input, SnipperState};
 use super::types::SnipperOutcome;
 use crate::editor::toolbar::Tool;
 use crate::snipper::selection::{SelectionConstraint, SelectionState};
 use image::RgbaImage;
 use snapin_annotation::AnnotationShape;
-use snapin_foundation::i18n::tr;
 use winit::event::ElementState;
 use winit::keyboard::{Key, NamedKey};
 
@@ -38,14 +37,6 @@ pub fn handle_key_input(
         return handle_text_key_input(state, key);
     }
 
-    if state
-        .recording
-        .as_ref()
-        .is_some_and(|session| session.status() == super::state::RecordingStatus::Completed)
-    {
-        return handle_completed_recording_key(state, key);
-    }
-
     if state.ocr.redaction_preview.is_some() && handle_redaction_preview_key(state, key) {
         return true;
     }
@@ -54,51 +45,6 @@ pub fn handle_key_input(
         Key::Named(named) => handle_named_key(state, *named, original_rgba),
         Key::Character(character) => handle_character_key(state, character, original_rgba),
         _ => false,
-    }
-}
-
-/// 结果页键盘操作；未识别按键也消费，避免误触截图保存、复制等旧快捷键。
-fn handle_completed_recording_key(state: &mut SnipperState, key: &Key) -> bool {
-    match key {
-        Key::Named(NamedKey::Escape) => handle_escape(state),
-        Key::Named(NamedKey::Enter) => {
-            if let Some(path) = state
-                .recording
-                .as_ref()
-                .and_then(|session| session.artifact())
-                .map(|artifact| artifact.path.clone())
-            {
-                state.session.desktop.open_in_file_manager(path);
-            }
-            true
-        }
-        Key::Character(character)
-            if state.viewport.modifiers.control_key() && character.eq_ignore_ascii_case("c") =>
-        {
-            if let Some(path) = state
-                .recording
-                .as_ref()
-                .and_then(|session| session.artifact())
-                .map(|artifact| artifact.path.to_string_lossy().into_owned())
-            {
-                state.submit_clipboard_text(
-                    path,
-                    SnipperClipboardAction::TransientStatus {
-                        success_message: snapin_foundation::i18n::tr("已复制录制文件路径")
-                            .to_string(),
-                        failure_label: "复制录制文件路径",
-                    },
-                );
-            }
-            true
-        }
-        Key::Named(NamedKey::Space) => {
-            if let Some(session) = state.recording.as_mut() {
-                session.toggle_preview_playback(std::time::Instant::now());
-            }
-            true
-        }
-        _ => true,
     }
 }
 
@@ -115,13 +61,7 @@ fn handle_named_key(state: &mut SnipperState, key: NamedKey, original_rgba: &Rgb
             state.viewport.magnifier.format = state.viewport.magnifier.format.next();
             true
         }
-        NamedKey::Enter if state.viewport.modifiers.control_key() => {
-            if state.phase().is_long_capture() {
-                false
-            } else {
-                handle_qr_open_link(state)
-            }
-        }
+        NamedKey::Enter if state.viewport.modifiers.control_key() => handle_qr_open_link(state),
         NamedKey::Enter if !state.viewport.modifiers.control_key() => {
             if let Some(index) = state.editor.selected_annotation.map(|id| id.get()) {
                 if matches!(
@@ -173,25 +113,13 @@ fn handle_control_character(
     }
     match key.to_ascii_lowercase().as_str() {
         "z" => {
-            if state.phase() == SnipperPhase::LongCapturing {
-                let undone = state.undo_long_capture_crop();
-                if undone {
-                    state.set_status_message(tr("已撤销上一次裁剪"));
-                }
-                return Some(undone);
-            }
             let changed = state.editor.annotations.undo();
-            state.sync_recording_overlay();
             // 撤销后新的文档最后一条接管可编辑权；文档为空则清除选中。
             super::annotation_edit::select_latest(state);
             Some(changed)
         }
         "y" => {
-            if state.phase() == SnipperPhase::LongCapturing {
-                return Some(false);
-            }
             let changed = state.editor.annotations.redo();
-            state.sync_recording_overlay();
             super::annotation_edit::select_latest(state);
             Some(changed)
         }
@@ -213,16 +141,6 @@ fn handle_action_character(
     key: &str,
     original_rgba: &RgbaImage,
 ) -> Option<bool> {
-    if state.phase().is_long_capture() {
-        if state.phase() == SnipperPhase::LongCapturing
-            && key.eq_ignore_ascii_case("a")
-            && !state.viewport.modifiers.control_key()
-        {
-            super::mouse::toggle_long_capture_auto_scroll(state, original_rgba);
-            return Some(true);
-        }
-        return Some(false);
-    }
     if key.eq_ignore_ascii_case("c") && !state.viewport.modifiers.control_key() {
         handle_copy_hex_color(state, original_rgba);
         return Some(false);
@@ -242,8 +160,6 @@ fn handle_action_character(
         "t" => super::actions::handle_action_translate(state, original_rgba),
         "r" => super::actions::handle_action_redact(state, original_rgba),
         "q" => super::actions::handle_action_qr(state, original_rgba),
-        "l" => super::actions::handle_action_long_capture(state, original_rgba),
-        "g" => super::actions::handle_action_start_recording(state, original_rgba),
         _ => return None,
     }
     Some(true)
@@ -255,9 +171,6 @@ fn handle_selection_character(
     key: &str,
     original_rgba: &RgbaImage,
 ) -> bool {
-    if state.phase().is_long_capture() {
-        return false;
-    }
     match key {
         "," => handle_history_back(state, original_rgba),
         "." => handle_history_forward(state, original_rgba),
@@ -345,9 +258,6 @@ fn nudge_locked_selection(
     dy: i32,
     original_rgba: &RgbaImage,
 ) -> bool {
-    if !state.can_adjust_selection() {
-        return false;
-    }
     let step = if state.viewport.modifiers.shift_key() {
         10
     } else {
@@ -489,26 +399,9 @@ fn handle_overlay_and_editor_escape(state: &mut SnipperState) -> bool {
     true
 }
 
-/// 逐级退出处理 (录屏 -> OCR浮层/编辑器子态 -> 长截图裁剪菜单 -> 长截图会话/选区 -> 退出窗口)
+/// 逐级退出处理 (OCR浮层/编辑器子态 -> 选区 -> 退出窗口)
 pub fn handle_escape(state: &mut SnipperState) -> bool {
-    if let Some(mut session) = state.recording.take() {
-        let completed_path = session.artifact().map(|artifact| artifact.path.clone());
-        session.cancel();
-        state.session.outcome =
-            Some(completed_path.map_or(SnipperOutcome::Cancelled, SnipperOutcome::RecordingSaved));
-        return true;
-    }
     if handle_overlay_and_editor_escape(state) {
-        return true;
-    }
-    if let Some(session) = state.long_capture.as_mut() {
-        // 裁剪子菜单开启时先收起菜单，避免误退丢弃已拼接成果
-        if !session.is_editing && session.crop_sub_menu_open {
-            session.crop_sub_menu_open = false;
-            return true;
-        }
-        state.abort_long_capture();
-        state.viewport.selection = SelectionState::Idle;
         return true;
     }
     if matches!(state.viewport.selection, SelectionState::Locked { .. }) {

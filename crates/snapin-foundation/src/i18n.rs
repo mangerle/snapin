@@ -142,40 +142,6 @@ pub fn tr(zh: &str) -> &str {
         "锥形箭头" => "Tapered Arrow",
         "截屏" => "Capture",
         "全屏截图" => "Fullscreen Capture",
-        "屏幕录制" => "Screen Recording",
-        "正在准备屏幕录制" => "Preparing screen recording",
-        "屏幕录制工具栏已打开，点击录制按钮开始" => {
-            "Screen recording toolbar opened. Click record to start"
-        }
-        "当前系统声音采集尚未接入，本次将录制无声视频" => {
-            "System audio capture is not available yet; this recording will be silent"
-        }
-        "当前采集通道不保证包含鼠标指针，鼠标高亮将不写入视频" => {
-            "The capture backend cannot guarantee cursor inclusion; cursor highlight will not be embedded"
-        }
-        "正在启动屏幕录制" => "Starting screen recording",
-        "正在编码录屏" => "Encoding screen recording",
-        "屏幕录制已暂停" => "Screen recording paused",
-        "录制期间选区位置已锁定" => "Selection is locked while recording",
-        "录制区域无效" => "Invalid recording region",
-        "开始或停止录制" => "Start or stop recording",
-        "暂停或继续" => "Pause or resume",
-        "系统声音" => "System audio",
-        "鼠标指针" => "Mouse cursor",
-        "录制设置" => "Recording settings",
-        "输出格式" => "Output format",
-        "切换帧率" => "Switch frame rate",
-        "帧率已切换为 {}FPS" => "Frame rate switched to {} FPS",
-        "录制已保存: {}" => "Recording saved: {}",
-        "录制已完成，文件: {}" => "Recording completed: {}",
-        "打开文件" => "Open file",
-        "复制文件路径" => "Copy file path",
-        "已复制录制文件路径" => "Recording file path copied",
-        "播放或暂停预览" => "Play or pause preview",
-        "重新录制" => "Record again",
-        "撤销标注" => "Undo annotation",
-        "重新开始" => "Restart",
-        "选区过小，无法开始屏幕录制" => "Selection is too small to start screen recording",
         "取色器" => "Color Picker",
         "贴图" => "Pin",
         "隐藏/显示所有贴图" => "Hide/Show All Pins",
@@ -279,92 +245,11 @@ pub fn tr(zh: &str) -> &str {
         "合成截图失败" => "Failed to compose screenshot",
         "保存截图失败" => "Failed to save screenshot",
         "导出 OCR 文本失败" => "Failed to export OCR text",
-        "长截图" => "Long Capture",
-        "选区过小，无法进入长截图" => "Selection is too small to enter long capture",
-        "选区过小，无法开始长截图录制" => "Selection is too small to start long capture",
-        "请先结束屏幕录制，再进入长截图" => {
-            "Finish screen recording before entering long capture"
-        }
-        "长截图已在进行中" => "Long capture is already in progress",
-        "请先完成或关闭长截图，再开始屏幕录制" => {
-            "Finish or close long capture before starting screen recording"
-        }
-        "长截图录制中：在选区内滚动鼠标自动拼接" => {
-            "Long capture recording: scroll mouse in selection to stitch automatically"
-        }
-        "长截图已停止：可调整选区或裁剪，点击开始重新录制" => {
-            "Long capture stopped: adjust the selection or crop, then start again"
-        }
-        "已切换长截图主方向并重置本轮拼接" => {
-            "Switched long capture direction and reset the current stitch"
-        }
-        "已执行上裁剪 (30px)" => "Cropped head (30px)",
-        "已执行下裁剪 (30px)" => "Cropped tail (30px)",
-        "已执行左裁剪 (30px)" => "Cropped left edge (30px)",
-        "已执行右裁剪 (30px)" => "Cropped right edge (30px)",
-        "已开启反向滚动自动裁剪" => "Auto-crop on reverse scrolling enabled",
-        "已关闭反向滚动自动裁剪" => "Auto-crop on reverse scrolling disabled",
-        "尺寸手柄" => "Size Grip",
         "垂直" => "Vertical",
         "水平" => "Horizontal",
         "裁剪" => "Crop",
-        "自动裁剪" => "Auto Crop",
-        "长图预览" => "Long Capture Preview",
-        "已进入长图编辑框：滚轮滚动浏览长图，可使用标注工具" => {
-            "Entered long capture editor: scroll to navigate, annotation tools available"
-        }
-        "抓屏分辨率与当前画布不一致，已保留原底图" => {
-            "Capture resolution differs from current canvas; kept previous frame"
-        }
-        "长截图画布已达最大安全上限，已暂停追加后续内容" => {
-            "Long capture canvas reached safety limit; paused appending"
-        }
-        "已有已拼接内容，再次点击方向按钮将清空重拍" => {
-            "Stitched content exists; click Direction again to reset"
-        }
-        "已达最小尺寸，无法继续裁剪" => "Minimum size reached; cannot crop further",
-        "已裁入首屏内部并暂停录制：可按 Ctrl+Z 撤销裁剪，或点击开始重录" => {
-            "Cropped into initial frame and paused: Ctrl+Z to undo, or click Start to re-record"
-        }
-        "已撤销上一次裁剪" => "Undid last crop",
-        "暂无可撤销的裁剪记录" => "No crop action to undo",
-        "补录" => "Resume Capture",
-        "已返回长截图暂停态：可继续滚动补录或裁剪头尾" => {
-            "Returned to long capture paused state: scroll to resume capture or crop edges"
-        }
-        "再次点击确认清空画布并切换方向" => {
-            "Click again to confirm clearing canvas and switching direction"
-        }
-        "当前纵向截图 (点击切换横向)" => "Vertical capture (click for horizontal)",
-        "当前横向截图 (点击切换纵向)" => "Horizontal capture (click for vertical)",
-        "停止截图" => "Stop capture",
-        "开始截图" => "Start capture",
-        "停止自动滚动 (A)" => "Stop auto-scroll (A)",
-        "自动滚到底部 (A)" => "Auto-scroll to end (A)",
-        "自动滚到底录制中：再次点击自动滚动按钮或滚动鼠标可随时停止" => {
-            "Auto-scrolling: click Auto-Scroll or scroll manually to stop"
-        }
-        "已自动滚动到底部并停止" => "Reached end and stopped auto-scrolling",
-        "自动滚动连续未能匹配新画面，已安全停止" => {
-            "Auto-scroll stopped safely after consecutive unmatched frames"
-        }
-        "已停止自动滚动，请手动滚动或调整选区" => {
-            "Auto-scroll stopped; scroll manually or adjust selection"
-        }
-        "处理队列繁忙，已限流等待对齐" => {
-            "Processing queue is busy; throttling capture for alignment"
-        }
-        "滚动过快，已限流等待拼接对齐" => {
-            "Scrolling too fast; throttling for stitch alignment"
-        }
         "编辑" => "Edit",
         "拖动工具栏" => "Drag toolbar",
-        "上裁剪 (30px)" => "Crop top (30px)",
-        "左裁剪 (30px)" => "Crop left (30px)",
-        "下裁剪 (30px)" => "Crop bottom (30px)",
-        "右裁剪 (30px)" => "Crop right (30px)",
-        "撤销裁剪 (Ctrl+Z)" => "Undo crop (Ctrl+Z)",
-        "反向滚动时自动裁剪多余画面" => "Auto-crop excess content on reverse scroll",
         _ => zh,
     }
 }

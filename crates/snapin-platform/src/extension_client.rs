@@ -71,19 +71,6 @@ async fn read_extension_token() -> Result<Arc<String>, PlatformError> {
     Ok(token)
 }
 
-async fn refresh_token_if_rotated(stale: &Arc<String>) -> Option<Arc<String>> {
-    let loaded = tokio::task::spawn_blocking(read_extension_token_blocking)
-        .await
-        .ok()
-        .and_then(Result::ok)?;
-    if loaded == **stale {
-        return None;
-    }
-    let updated = Arc::new(loaded);
-    extension_token_cache().store(Some(updated.clone()));
-    Some(updated)
-}
-
 fn read_extension_token_blocking() -> Result<String, PlatformError> {
     let path = AppPaths::runtime_dir().join(EXTENSION_TOKEN_FILE);
     let token = snapin_foundation::read_utf8_file_limited(&path, EXTENSION_TOKEN_MAX_BYTES)
@@ -236,147 +223,6 @@ pub async fn capture_fullscreen_extension_with_cursor(
     Ok(success)
 }
 
-/// GNOME 扩展局部选区截屏请求参数。
-#[derive(Debug, Clone, Copy)]
-pub struct ExtensionAreaCaptureRequest<'a> {
-    /// 目标运行时 PNG 路径
-    pub target_path: &'a str,
-    /// 需要在合成器内临时隐藏的覆盖层标题
-    pub exclude_title: &'a str,
-    /// 物理像素选区边界 `(x, y, width, height)`
-    pub bounds: (u32, u32, u32, u32),
-    /// 是否包含系统鼠标指针
-    pub include_cursor: bool,
-}
-
-/// 解析扩展 `CaptureAreaExcludingTitle` 返回的 `"offsetX,offsetY"` 坐标偏移。
-fn parse_area_capture_origin(raw: &str) -> Option<(u32, u32)> {
-    let (ox, oy) = raw.trim().split_once(',')?;
-    let x = ox.trim().parse::<u32>().ok()?;
-    let y = oy.trim().parse::<u32>().ok()?;
-    Some((x, y))
-}
-
-/// 请求扩展抓取全屏，并在抓帧瞬间隐藏指定标题的 Snapin 覆盖层。
-///
-/// 该方法只允许由已更新到正式 UUID 的新版扩展提供。旧扩展缺少此方法时直接返回错误，
-/// 不能回退到普通抓屏，否则录屏会包含 Snapin 覆盖层。
-///
-/// # Errors
-///
-/// 扩展不可用、D-Bus 调用超时或返回值解析失败时返回 [`PlatformError::DBus`]。
-pub async fn capture_fullscreen_extension_excluding_title(
-    target_path: &str,
-    exclude_title: &str,
-    include_cursor: bool,
-) -> Result<bool, PlatformError> {
-    let token = read_extension_token().await?;
-    let (success,): (bool,) = call_extension(
-        "CaptureFullscreenExcludingTitle",
-        &(token.as_str(), target_path, exclude_title, include_cursor),
-    )
-    .await?;
-    if !success {
-        if let Some(refreshed) = refresh_token_if_rotated(&token).await {
-            let (retried,): (bool,) = call_extension(
-                "CaptureFullscreenExcludingTitle",
-                &(
-                    refreshed.as_str(),
-                    target_path,
-                    exclude_title,
-                    include_cursor,
-                ),
-            )
-            .await?;
-            return Ok(retried);
-        }
-    }
-    Ok(success)
-}
-
-/// 请求扩展只截取并编码指定物理选区（排除覆盖层窗口），减少整屏 4K 编解码与内存开销。
-///
-/// 返回 `Ok(Some((offset_x, offset_y)))` 表示已写入 PNG 且导出的局部图像相对请求选区
-/// 的物理左上角对齐偏移为 `(offset_x, offset_y)`；返回 `Ok(None)` 表示旧扩展或非均匀多屏
-/// 环境建议无缝回退到全屏抓取。
-///
-/// # Errors
-///
-/// 会话总线不可用、扩展不可用或 D-Bus 调用失败时返回 [`PlatformError`]。
-pub async fn capture_area_extension_excluding_title(
-    request: ExtensionAreaCaptureRequest<'_>,
-) -> Result<Option<(u32, u32)>, PlatformError> {
-    let (x, y, width, height) = request.bounds;
-    let mut token = read_extension_token().await?;
-    let mut raw = call_area_capture(&token, &request, (x, y, width, height)).await?;
-    if raw.is_empty() {
-        if let Some(refreshed) = refresh_token_if_rotated(&token).await {
-            token = refreshed;
-            raw = call_area_capture(&token, &request, (x, y, width, height)).await?;
-        }
-    }
-    Ok(parse_area_capture_origin(&raw))
-}
-
-async fn call_area_capture(
-    token: &str,
-    request: &ExtensionAreaCaptureRequest<'_>,
-    bounds: (u32, u32, u32, u32),
-) -> Result<String, PlatformError> {
-    let (x, y, width, height) = bounds;
-    let arguments = (
-        token,
-        request.target_path,
-        request.exclude_title,
-        x.min(i32::MAX as u32) as i32,
-        y.min(i32::MAX as u32) as i32,
-        width.min(i32::MAX as u32) as i32,
-        height.min(i32::MAX as u32) as i32,
-        request.include_cursor,
-    );
-    let (origin,): (String,) = call_extension("CaptureAreaExcludingTitle", &arguments).await?;
-    Ok(origin)
-}
-
-/// 请求 GNOME 扩展建立连续录屏流并返回 PipeWire 节点号。
-///
-/// # Errors
-///
-/// 扩展不可用、会话被系统锁定、ScreenCast 创建失败或等待节点超时时返回平台错误。
-pub async fn start_recording_stream(
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
-    include_cursor: bool,
-) -> Result<u32, PlatformError> {
-    let token = read_extension_token().await?;
-    let (node_id,): (u32,) = call_extension(
-        "StartRecordingStream",
-        &(
-            token.as_str(),
-            x.min(i32::MAX as u32) as i32,
-            y.min(i32::MAX as u32) as i32,
-            width.min(i32::MAX as u32) as i32,
-            height.min(i32::MAX as u32) as i32,
-            include_cursor,
-        ),
-    )
-    .await?;
-    Ok(node_id)
-}
-
-/// 停止 GNOME 扩展持有的连续录屏流。
-///
-/// # Errors
-///
-/// 扩展不可用或 D-Bus 调用失败时返回平台错误。
-pub async fn stop_recording_stream() -> Result<(), PlatformError> {
-    let token = read_extension_token().await?;
-    let (_success,): (bool,) = call_extension("StopRecordingStream", &(token.as_str(),)).await?;
-    Ok(())
-}
-
 /// 请求扩展枚举当前活动工作区可见窗口的物理像素矩形。
 ///
 /// 返回顺序为窗口堆叠顺序（底层到顶层），调用方应反向遍历以优先命中顶层窗口。
@@ -390,68 +236,6 @@ pub async fn list_windows() -> Result<Vec<WindowRect>, PlatformError> {
     let token = read_extension_token().await?;
     let (json,): (String,) = call_extension("ListWindows", &(token.as_str(),)).await?;
     parse_windows_json(&json)
-}
-
-/// 请求 GNOME 扩展通过 Clutter 虚拟指针注入二维滚轮事件，并优先聚焦指定选区坐标命中的目标窗口。
-///
-/// 方向沿用 Winit 约定：`delta_x > 0` 向左、`delta_x < 0` 向右；`delta_y > 0` 向上、`delta_y < 0` 向下。
-/// 若提供 `focus_point`（物理像素坐标），优先调用 `SimulateScrollAt` 以免指针悬停在选区外控制条上时
-/// 误聚焦标题栏或空白桌面；遇到尚未重启加载新方法的旧扩展实例时自动降级到 `SimulateScroll2D` / `SimulateScroll`。
-///
-/// # Errors
-///
-/// 扩展不在线、能力令牌不可用、D-Bus 调用超时或返回值解析失败时返回 [`PlatformError`]。
-pub async fn simulate_mouse_wheel_extension(
-    delta_x: f32,
-    delta_y: f32,
-    focus_point: Option<(f32, f32)>,
-) -> Result<bool, PlatformError> {
-    let valid_x = delta_x.is_finite() && delta_x.abs() >= f32::EPSILON;
-    let valid_y = delta_y.is_finite() && delta_y.abs() >= f32::EPSILON;
-    if !valid_x && !valid_y {
-        return Ok(false);
-    }
-
-    let token = read_extension_token().await?;
-    if let Some((anchor_x, anchor_y)) =
-        focus_point.filter(|(ax, ay)| ax.is_finite() && ay.is_finite())
-    {
-        let args = (
-            token.as_str(),
-            f64::from(delta_x),
-            f64::from(delta_y),
-            true,
-            f64::from(anchor_x),
-            f64::from(anchor_y),
-        );
-        let response: Result<(bool,), _> = call_extension("SimulateScrollAt", &args).await;
-        match response {
-            Ok((success,)) => return Ok(success),
-            Err(PlatformError::DBus { message, .. }) if message.contains("UnknownMethod") => {
-                tracing::debug!("GNOME 扩展尚未加载 SimulateScrollAt，降级为无锚点滚轮注入");
-            }
-            Err(error) => return Err(error),
-        }
-    }
-
-    if !valid_x {
-        let arguments = (token.as_str(), f64::from(delta_y));
-        let (success,): (bool,) = call_extension("SimulateScroll", &arguments).await?;
-        return Ok(success);
-    }
-
-    let arguments = (token.as_str(), f64::from(delta_x), f64::from(delta_y));
-    let response: Result<(bool,), _> = call_extension("SimulateScroll2D", &arguments).await;
-    match response {
-        Ok((success,)) => Ok(success),
-        Err(PlatformError::DBus { message, .. }) if message.contains("UnknownMethod") => {
-            tracing::warn!(
-                "GNOME 扩展版本过旧尚未加载 SimulateScroll2D，请重新登录会话以支持横向滚轮注入"
-            );
-            Ok(false)
-        }
-        Err(error) => Err(error),
-    }
 }
 
 /// 解析扩展返回的窗口 JSON，并把逻辑坐标换算为物理像素。
@@ -579,13 +363,5 @@ mod tests {
         assert!(!is_unknown_method_error_name(
             "org.freedesktop.DBus.Error.AccessDenied"
         ));
-    }
-
-    #[test]
-    fn test_parse_area_capture_origin_parses_valid_and_rejects_empty() {
-        assert_eq!(parse_area_capture_origin("3,7"), Some((3, 7)));
-        assert_eq!(parse_area_capture_origin(" 0 , 12 \n"), Some((0, 12)));
-        assert_eq!(parse_area_capture_origin(""), None);
-        assert_eq!(parse_area_capture_origin("-1,5"), None);
     }
 }

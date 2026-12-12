@@ -13,8 +13,7 @@ use super::wayland_clipboard::{PreparedSelection, SelectionTarget};
 use crate::ports::DesktopPort;
 #[cfg(target_os = "linux")]
 use crate::ports::{
-    ClipboardJobId, ClipboardResult, ClipboardSink, ClipboardWrite, LongCaptureFrameRequest,
-    PortError, PortErrorKind, ScreenCaptureSink,
+    ClipboardJobId, ClipboardResult, ClipboardSink, ClipboardWrite, PortError, PortErrorKind,
 };
 #[cfg(target_os = "linux")]
 use snapin_foundation::Rect;
@@ -299,18 +298,6 @@ impl DesktopPort for WorkspaceDesktop {
 
     fn notify_copy(&self, body: &str) {
         self.inner.notify_copy(body);
-    }
-
-    fn long_capture_requires_window_hide(&self) -> bool {
-        self.inner.long_capture_requires_window_hide()
-    }
-
-    fn capture_long_capture_frame(
-        &self,
-        request: LongCaptureFrameRequest,
-        sink: ScreenCaptureSink,
-    ) -> Result<(), PortError> {
-        self.inner.capture_long_capture_frame(request, sink)
     }
 }
 

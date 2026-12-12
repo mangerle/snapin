@@ -26,7 +26,6 @@ mod error;
 mod id;
 mod jobs;
 pub mod model;
-mod recording;
 pub mod runner;
 mod types;
 
@@ -37,20 +36,13 @@ pub use clipboard::{
     noop_clipboard_event_sink, ClipboardEventSink, ClipboardJobId, ClipboardPayload,
     ClipboardResult, ClipboardSink, ClipboardTarget, ClipboardWrite,
 };
-pub use desktop::{
-    noop_screen_capture_event_sink, DesktopPort, LongCaptureFrameRequest, NoopDesktop,
-    ScreenCaptureEventSink, ScreenCaptureSink, WheelDelta, WorkspaceState, WorkspaceStateStore,
-};
+pub use desktop::{DesktopPort, NoopDesktop, WorkspaceState, WorkspaceStateStore};
 pub use error::{PortError, PortErrorKind};
 pub use id::{GroupId, PasterId};
 pub use jobs::{JobCancel, JobId, MediaJob, MediaJobOutcome, MediaJobRunner, PasterJobKind};
 pub use model::{
     flip_pixmap_horizontal, flip_pixmap_vertical, rotate_pixmap_ccw, rotate_pixmap_cw, PasterItem,
     PasterTransform, ShapeId,
-};
-pub use recording::{
-    NoopScreenRecorder, RecordingArtifact, RecordingEvent, RecordingEventSink, RecordingFormat,
-    RecordingHandle, RecordingOptions, RecordingPreviewFrame, RecordingRegion, ScreenRecorder,
 };
 pub use runner::{
     MockWorkspaceDriver, SnipperLaunch, SnipperOutcome, SnipperRuntime, WindowRect,

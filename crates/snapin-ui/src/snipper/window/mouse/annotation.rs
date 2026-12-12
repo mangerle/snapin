@@ -12,10 +12,7 @@ pub(super) fn handle_annotation_press(
     screen_y: f32,
     is_double_click: bool,
 ) -> Option<bool> {
-    if !state.can_interact_annotation_at(screen_x, screen_y) {
-        return None;
-    }
-    let (cx, cy) = state.annotation_point(screen_x, screen_y);
+    let (cx, cy) = (screen_x, screen_y);
     let allow_locked_annotation = state.viewport.modifiers.alt_key();
 
     // 0. 双击优先唤起文字就地编辑

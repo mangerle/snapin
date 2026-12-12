@@ -10,17 +10,8 @@ pub fn handle_cursor_move(
     screen_w: f32,
     screen_h: f32,
 ) -> bool {
-    // 录屏工具栏悬停会提前返回，坐标必须在分支前落库；否则紧接着的鼠标按下
-    // 仍使用上一次位置，帧率和其他录屏按钮会全部命中失败。
     state.viewport.cursor_pos = pos;
     state.viewport.cursor_ready = true;
-    if let Some(needle) = super::recording::handle_recording_cursor_move(
-        state,
-        (pos.0 as f32, pos.1 as f32),
-        (screen_w, screen_h),
-    ) {
-        return needle;
-    }
     if state.ocr.editor.is_some() {
         return handle_editor_cursor_move(state, pos.0 as f32, pos.1 as f32, screen_w, screen_h);
     }
@@ -36,41 +27,17 @@ pub fn handle_cursor_move(
 
     // 标注编辑拖拽优先于选区与工具栏悬停处理
     if state.editor.annotation.is_selecting_text {
-        let (ax, ay) = state.annotation_point(frame.x, frame.y);
         if let Some(session) = &mut state.editor.annotation.active_text_input {
-            session.set_cursor_from_screen_point(ax, ay, true, 1.0);
+            session.set_cursor_from_screen_point(frame.x, frame.y, true, 1.0);
             return true;
         }
     }
     if state.editor.annotation_drag.is_some() {
-        let (ax, ay) = state.annotation_point(frame.x, frame.y);
-        return crate::snipper::window::annotation_edit::handle_drag_move(state, ax, ay);
+        return crate::snipper::window::annotation_edit::handle_drag_move(state, frame.x, frame.y);
     }
     if state.editor.annotation.toolbar.is_dragging() {
         return state.editor.annotation.toolbar.drag_to(frame.x, frame.y);
     }
-    if let Some(session) = state.long_capture.as_mut() {
-        if session.is_dragging_toolbar() {
-            return session.drag_toolbar_to(
-                frame.x,
-                frame.y,
-                frame.screen_width,
-                frame.screen_height,
-                state.editor.annotation.toolbar.ui_scale,
-            );
-        }
-        if session.is_dragging_thumbnail {
-            let span = match state.viewport.selection {
-                SelectionState::Locked { rect, .. } => match session.direction {
-                    snapin_render::StitchDirection::Vertical => rect.height,
-                    snapin_render::StitchDirection::Horizontal => rect.width,
-                },
-                _ => frame.screen_height,
-            };
-            return session.seek_viewport_from_thumbnail_point(frame.x, frame.y, span);
-        }
-    }
-
     match state.viewport.selection {
         SelectionState::Idle => handle_idle_cursor(state, frame),
         SelectionState::Creating { start, current } => {
@@ -201,36 +168,11 @@ fn handle_locked_cursor(
         update_selection_drag(state, rect, drag, frame);
         return true;
     }
-    // 长截图捕获阶段优先更新专用控制条悬停态，并拦截其区域内的画布命中。
-    if let Some(session) = state.long_capture.as_mut() {
-        if !session.is_editing {
-            let ui_scale = state.editor.annotation.toolbar.ui_scale;
-            let (sel_w, sel_h) = (rect.width.round() as u32, rect.height.round() as u32);
-            let next_hovered = crate::snipper::canvas::long_capture::hit_test_long_capture_bar(
-                session, frame.x, frame.y, ui_scale, sel_w, sel_h,
-            );
-            if session.hovered_action != next_hovered {
-                session.hovered_action = next_hovered;
-                return true;
-            }
-            if session
-                .toolbar_rect
-                .is_some_and(|r| r.contains(frame.x, frame.y))
-                || session
-                    .crop_submenu_rect
-                    .is_some_and(|r| r.contains(frame.x, frame.y))
-            {
-                return false;
-            }
-            return false;
-        }
-    }
-    if state.recording.is_none()
-        && state
-            .editor
-            .annotation
-            .toolbar
-            .contains_point(frame.x, frame.y)
+    if state
+        .editor
+        .annotation
+        .toolbar
+        .contains_point(frame.x, frame.y)
     {
         return state
             .editor
@@ -239,7 +181,7 @@ fn handle_locked_cursor(
             .handle_mouse_move(frame.x, frame.y);
     }
     if state.editor.annotation.toolbar.active_tool == Some(Tool::Eraser) {
-        let point = clamped_annotation_point(state, rect, frame);
+        let point = clamped_annotation_point(rect, frame);
         eraser::handle_drag_move(state, (point.x, point.y));
         return true;
     }
@@ -249,12 +191,11 @@ fn handle_locked_cursor(
         update_drawing_stroke(state, rect, frame);
         return true;
     }
-    let hover_changed = state.recording.is_none()
-        && state
-            .editor
-            .annotation
-            .toolbar
-            .handle_mouse_move(frame.x, frame.y);
+    let hover_changed = state
+        .editor
+        .annotation
+        .toolbar
+        .handle_mouse_move(frame.x, frame.y);
     hover_changed || has_brush_cursor(state)
 }
 
@@ -273,18 +214,14 @@ fn update_selection_drag(state: &mut SnipperState, rect: Rect, drag: DragMode, f
     );
 }
 
-/// 将光标夹取到当前编辑视口范围（长图编辑态同步转换为长画布坐标）。
-fn clamped_annotation_point(state: &SnipperState, rect: Rect, frame: CursorFrame) -> Point {
-    if let Some(space) = state.long_canvas_space() {
-        space.clamp_screen_to_canvas(frame.x, frame.y)
-    } else {
-        clamped_cursor_point(rect, frame)
-    }
+/// 将光标夹取到当前编辑视口范围。
+fn clamped_annotation_point(rect: Rect, frame: CursorFrame) -> Point {
+    clamped_cursor_point(rect, frame)
 }
 
 /// 将光标夹取到锁定选区内并更新当前绘制工具轨迹。
 fn update_drawing_stroke(state: &mut SnipperState, rect: Rect, frame: CursorFrame) {
-    let point = clamped_annotation_point(state, rect, frame);
+    let point = clamped_annotation_point(rect, frame);
     let Some(tool) = state.editor.annotation.toolbar.active_tool else {
         return;
     };
@@ -391,13 +328,6 @@ pub(super) fn constrain_with_shift(
 
 /// 当前工具是否需要持续跟随光标重绘圆形画笔轮廓。
 fn has_brush_cursor(state: &SnipperState) -> bool {
-    if state
-        .long_capture
-        .as_ref()
-        .is_some_and(|session| !session.is_editing)
-    {
-        return false;
-    }
     match state.editor.annotation.toolbar.active_tool {
         Some(Tool::Mosaic) => {
             state

@@ -1,7 +1,7 @@
 //! 字形与位图像素预乘 Alpha 混合与双向格式转换原语。
 
 use image::RgbaImage;
-use tiny_skia::{ColorU8, Pixmap, PixmapMut, PremultipliedColorU8};
+use tiny_skia::{ColorU8, Pixmap, PremultipliedColorU8};
 
 /// 待混合的字形 RGBA 像素。
 #[derive(Debug, Clone, Copy)]
@@ -10,23 +10,6 @@ pub(super) struct GlyphPixel {
     pub green: u8,
     pub blue: u8,
     pub alpha: u8,
-}
-
-/// 从直通 RGBA 图像向预乘 Alpha `Pixmap` 拷贝的子区域描述。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BlitRgbaRegion {
-    /// 源图像左上角 X 坐标
-    pub src_x: u32,
-    /// 源图像左上角 Y 坐标
-    pub src_y: u32,
-    /// 目标 Pixmap 左上角 X 坐标
-    pub dst_x: u32,
-    /// 目标 Pixmap 左上角 Y 坐标
-    pub dst_y: u32,
-    /// 拷贝区域宽度（像素）
-    pub width: u32,
-    /// 拷贝区域高度（像素）
-    pub height: u32,
 }
 
 /// 将单个直通（Unpremultiplied）RGBA 像素转换为 tiny-skia 预乘格式。
@@ -103,47 +86,6 @@ pub fn pixmap_into_rgba_image(pixmap: Pixmap) -> Option<RgbaImage> {
         }
     }
     RgbaImage::from_raw(w, h, raw)
-}
-
-/// 将直通 RGBA 源图的指定子区域预乘并拷贝到目标 `PixmapMut` 指定坐标。
-///
-/// 用于长图视口与缩略图直接切片上屏，避免中间分配 `view.to_image()` 堆缓冲，
-/// 同时严格维持预乘像素布局契约。
-pub fn blit_straight_rgba_region_to_pixmap(
-    src: &RgbaImage,
-    dst: &mut PixmapMut<'_>,
-    region: BlitRgbaRegion,
-) {
-    let (sw, sh) = src.dimensions();
-    let (dw, dh) = (dst.width(), dst.height());
-    let copy_w = region
-        .width
-        .min(sw.saturating_sub(region.src_x))
-        .min(dw.saturating_sub(region.dst_x));
-    let copy_h = region
-        .height
-        .min(sh.saturating_sub(region.src_y))
-        .min(dh.saturating_sub(region.dst_y));
-    if copy_w == 0 || copy_h == 0 {
-        return;
-    }
-
-    let src_raw = src.as_raw();
-    let dst_raw = dst.data_mut();
-    let src_stride = sw as usize * 4;
-    let dst_stride = dw as usize * 4;
-    let row_bytes = copy_w as usize * 4;
-
-    for row in 0..copy_h as usize {
-        let s_start = (region.src_y as usize + row) * src_stride + region.src_x as usize * 4;
-        let d_start = (region.dst_y as usize + row) * dst_stride + region.dst_x as usize * 4;
-        if let (Some(src_slice), Some(dst_slice)) = (
-            src_raw.get(s_start..s_start + row_bytes),
-            dst_raw.get_mut(d_start..d_start + row_bytes),
-        ) {
-            write_premultiplied_row(src_slice, dst_slice);
-        }
-    }
 }
 
 /// 将单个字形像素按预乘 Alpha 混合写入目标 RGBA 缓冲区。
@@ -224,30 +166,5 @@ mod tests {
         assert_eq!(restored.get_pixel(0, 0).0, [200, 100, 50, 255]);
         assert_eq!(restored.get_pixel(1, 0).0, [255, 0, 0, 128]);
         assert_eq!(restored.get_pixel(2, 0).0, [0, 0, 0, 0]);
-    }
-
-    /// 区域 blit 必须按目标与源尺寸安全裁切并预乘写入目标位图。
-    #[test]
-    fn test_blit_straight_rgba_region_premultiplies_and_clips() {
-        let mut src = RgbaImage::from_pixel(4, 4, Rgba([10, 20, 30, 255]));
-        src.put_pixel(2, 1, Rgba([200, 100, 0, 128]));
-
-        let mut dst = Pixmap::new(3, 3).expect("目标 Pixmap 应创建成功");
-        blit_straight_rgba_region_to_pixmap(
-            &src,
-            &mut dst.as_mut(),
-            BlitRgbaRegion {
-                src_x: 1,
-                src_y: 1,
-                dst_x: 1,
-                dst_y: 0,
-                width: 4,
-                height: 4,
-            },
-        );
-
-        // src(2,1) 落在 dst(2,0)
-        let idx = 2 * 4;
-        assert_eq!(&dst.data()[idx..idx + 4], &[100, 50, 0, 128]);
     }
 }

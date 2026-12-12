@@ -30,12 +30,6 @@ pub enum SnipperPhase {
     OcrEditing,
     /// 后台媒体异步任务（OCR推理、翻译网络请求、图像保存等）执行中
     Busy,
-    /// 选区录屏工具栏正在工作
-    Recording,
-    /// 正在进行长截图录制捕获或停止待命
-    LongCapturing,
-    /// 长截图拼接完成，正在进行全功能长图滚动标注编辑
-    LongCaptureEditing,
 }
 
 impl SnipperPhase {
@@ -59,25 +53,11 @@ impl SnipperPhase {
     pub fn is_busy(self) -> bool {
         matches!(self, Self::Busy)
     }
-
-    /// 当前是否处于长截图流程（正在采集、已暂停长截图或进入长图编辑态）。
-    pub fn is_long_capture(self) -> bool {
-        matches!(self, Self::LongCapturing | Self::LongCaptureEditing)
-    }
 }
 
 impl SnipperState {
     /// 推导当前会话所处的高层交互阶段。
     pub fn phase(&self) -> SnipperPhase {
-        if let Some(session) = &self.long_capture {
-            if session.is_editing {
-                return SnipperPhase::LongCaptureEditing;
-            }
-            return SnipperPhase::LongCapturing;
-        }
-        if self.recording.is_some() {
-            return SnipperPhase::Recording;
-        }
         if self.ocr.editor.is_some() {
             return SnipperPhase::OcrEditing;
         }
@@ -107,17 +87,6 @@ impl SnipperState {
                 active_drag: None, ..
             } => SnipperPhase::SelectionSettled,
         }
-    }
-
-    /// 当前阶段是否允许拖拽边界手柄、整体移动或使用方向键微调锁定选区。
-    ///
-    /// 长截图仅在“已暂停且未进入长图编辑态”时允许重新调整选区；正在录制或处于
-    /// 长图编辑态时必须锁定选区几何尺寸，防止破坏当前已拼接或待标注的画布坐标系。
-    pub(crate) fn can_adjust_selection(&self) -> bool {
-        !self
-            .long_capture
-            .as_ref()
-            .is_some_and(|session| session.is_capturing || session.is_editing)
     }
 }
 
