@@ -148,30 +148,22 @@ async fn test_baidu_maps_business_error_code() {
 
 #[tokio::test]
 async fn test_baidu_rejects_result_count_mismatch() {
-    let mock = MockHttpServer::start(vec![(
-        200,
-        r#"{"trans_result":[{"src":"apple","dst":"苹果"}]}"#,
-    )]);
+    let mock = MockHttpServer::start(vec![
+        (200, r#"{"trans_result":[{"src":"apple","dst":"苹果"}]}"#),
+        (200, r#"{"trans_result":[{"src":"apple","dst":"苹果"}]}"#),
+        (200, r#"{"trans_result":[{"src":"pen","dst":"钢笔"}]}"#),
+    ]);
     let translator = BaiduTranslator::with_endpoint(
         mock.endpoint("/api/trans/vip/translate"),
         "app-id".to_string(),
         "secret".to_string(),
     );
 
-    let error = translator
+    let result = translator
         .translate_batch(&texts(&["apple", "pen"]), "en", "zh")
         .await
-        .expect_err("译文条数不一致必须报错，否则会静默丢行");
-    match error {
-        ServiceError::ApiError { code, message, .. } => {
-            assert_eq!(code, "RESULT_COUNT_MISMATCH");
-            assert!(
-                message.contains("不一致"),
-                "错误信息应说明条数不一致，实际: {message}"
-            );
-        }
-        other => panic!("应返回服务商业务错误，实际: {other:?}"),
-    }
+        .expect("批量条数不一致时应自动降级逐条翻译成功");
+    assert_eq!(result, texts(&["苹果", "钢笔"]));
 }
 
 #[tokio::test]

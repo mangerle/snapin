@@ -644,7 +644,7 @@ msgstr "Adjust the annotation toolbar size"
 msgid "调试 (Debug)"
 msgstr "Debug"
 
-msgid "谷歌翻译 (免 Key 稳定)"
+msgid "谷歌翻译 (免 Key，可能受网络影响)"
 msgstr "Google Translate"
 
 msgid "贴图工作区 (Workspace)"

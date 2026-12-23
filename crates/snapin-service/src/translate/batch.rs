@@ -48,8 +48,28 @@ where
             results.extend(std::iter::repeat_n(String::new(), batch.len()));
             continue;
         }
-        let translated = request(query, indices.len()).await?;
-        results.extend(merge_joined_results(batch.len(), &indices, translated)?);
+        match request(query, indices.len()).await {
+            Ok(translated) => {
+                results.extend(merge_joined_results(batch.len(), &indices, translated)?);
+            }
+            Err(crate::ServiceError::ApiError { code, .. })
+                if code == "RESULT_COUNT_MISMATCH" && indices.len() > 1 =>
+            {
+                tracing::warn!(
+                    "合并翻译返回行数与请求不一致（{} 条），自动降级为逐条翻译",
+                    indices.len()
+                );
+                let mut single_results = Vec::with_capacity(indices.len());
+                for &index in &indices {
+                    let single = batch[index].replace(['\r', '\n'], " ");
+                    let mut translated = request(single, 1).await?;
+                    let item = translated.pop().unwrap_or_default();
+                    single_results.push(item);
+                }
+                results.extend(merge_joined_results(batch.len(), &indices, single_results)?);
+            }
+            Err(error) => return Err(error),
+        }
     }
     Ok(results)
 }
@@ -187,5 +207,34 @@ mod tests {
         let batch = vec!["a\nb".to_string(), "c".to_string()];
         let (joined, _) = join_batch(&batch);
         assert_eq!(joined, "a b\nc");
+    }
+
+    /// 合并翻译返回行数不一致时必须自动降级为逐条翻译并保留顺序。
+    #[tokio::test]
+    async fn test_translate_joined_batches_falls_back_to_single_on_mismatch() {
+        let texts = vec!["hello".to_string(), "  ".to_string(), "world".to_string()];
+        let mut calls = Vec::new();
+        let translated =
+            translate_joined_batches(&texts, BatchLimits::new(10, 100, 100), |query, expected| {
+                calls.push((query.clone(), expected));
+                async move {
+                    if expected > 1 {
+                        return Err(crate::ServiceError::ApiError {
+                            provider: "mock".to_string(),
+                            code: "RESULT_COUNT_MISMATCH".to_string(),
+                            message: "行数不一致".to_string(),
+                        });
+                    }
+                    Ok(vec![format!("译:{query}")])
+                }
+            })
+            .await
+            .expect("降级逐条翻译应成功");
+
+        assert_eq!(translated, vec!["译:hello", "", "译:world"]);
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].1, 2);
+        assert_eq!(calls[1], ("hello".to_string(), 1));
+        assert_eq!(calls[2], ("world".to_string(), 1));
     }
 }

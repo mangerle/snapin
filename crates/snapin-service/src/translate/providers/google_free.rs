@@ -26,6 +26,15 @@ const GOOGLE_ENDPOINTS: &[&str] = &[
 /// 接口要求的客户端标识，缺失或更换会导致参数校验失败
 const GOOGLE_CLIENT: &str = "dict-chrome-ex";
 
+/// 常规浏览器 User-Agent，降低被风控拦截概率
+const GOOGLE_USER_AGENT: &str =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
+
+/// 遭遇 HTTP 429 时的默认退避等待时间
+const DEFAULT_RATE_LIMIT_BACKOFF_MS: u64 = 300;
+/// 单次退避等待上限，避免拖慢用户交互
+const MAX_RATE_LIMIT_BACKOFF_MS: u64 = 2_000;
+
 /// 免费谷歌翻译服务适配器
 pub struct GoogleFreeTranslator {
     client: Client,
@@ -79,6 +88,7 @@ impl GoogleFreeTranslator {
         let response = self
             .client
             .get(request.endpoint)
+            .header(reqwest::header::USER_AGENT, GOOGLE_USER_AGENT)
             .query(&params)
             .send()
             .await
@@ -89,6 +99,39 @@ impl GoogleFreeTranslator {
         parse_response(&body, batch.texts.len())
     }
 
+    /// 对单个端点执行请求；仅在遭遇 429 限流时短退避重试一次，其它错误立即切备用端点。
+    async fn request_endpoint_with_retry(
+        &self,
+        endpoint: &str,
+        batch: BatchTextRequest<'_>,
+    ) -> Result<Vec<String>, ServiceError> {
+        match self
+            .request_endpoint(EndpointBatchRequest {
+                endpoint,
+                batch: BatchTextRequest {
+                    texts: batch.texts,
+                    source_lang: batch.source_lang,
+                    target_lang: batch.target_lang,
+                },
+            })
+            .await
+        {
+            Err(ServiceError::RateLimited {
+                retry_after_secs, ..
+            }) => {
+                let wait_ms = retry_after_secs
+                    .map(|secs| secs.saturating_mul(1_000))
+                    .unwrap_or(DEFAULT_RATE_LIMIT_BACKOFF_MS)
+                    .min(MAX_RATE_LIMIT_BACKOFF_MS);
+                tracing::debug!("谷歌翻译触发 429 限流，等待 {wait_ms}ms 后重试端点: {endpoint}");
+                tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                self.request_endpoint(EndpointBatchRequest { endpoint, batch })
+                    .await
+            }
+            other => other,
+        }
+    }
+
     /// 对一批文本按端点顺序尝试，全部端点失败时返回首个错误。
     async fn request_batch(
         &self,
@@ -97,14 +140,14 @@ impl GoogleFreeTranslator {
         let mut first_error: Option<ServiceError> = None;
         for endpoint in &self.endpoints {
             match self
-                .request_endpoint(EndpointBatchRequest {
+                .request_endpoint_with_retry(
                     endpoint,
-                    batch: BatchTextRequest {
+                    BatchTextRequest {
                         texts: batch.texts,
                         source_lang: batch.source_lang,
                         target_lang: batch.target_lang,
                     },
-                })
+                )
                 .await
             {
                 Ok(results) => return Ok(results),

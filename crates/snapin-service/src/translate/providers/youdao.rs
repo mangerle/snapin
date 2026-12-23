@@ -124,10 +124,17 @@ fn parse_response(body: &[u8], expected: usize) -> Result<Vec<String>, ServiceEr
             message: format!("无法解析有道翻译 JSON 响应: {error}"),
         })?;
     if data.error_code != "0" {
+        let detail = match data.error_code.as_str() {
+            "108" => "应用 ID 无效",
+            "202" => "签名校验失败，请检查密钥配置",
+            "401" => "账户已经欠费或余额不足",
+            "411" => "访问频率受限，请稍后重试",
+            _ => "有道翻译请求未成功",
+        };
         return Err(ServiceError::ApiError {
             provider: "youdao".to_string(),
             code: data.error_code,
-            message: "有道翻译请求未成功".to_string(),
+            message: detail.to_string(),
         });
     }
     let translated = data.translation.ok_or_else(|| ServiceError::ApiError {
