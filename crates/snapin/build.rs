@@ -20,7 +20,7 @@ fn main() {
 </assembly>"#,
         );
         if let Err(error) = res.compile() {
-            println!("cargo:warning=为 Windows 可执行文件嵌入图标与清单资源失败: {error}");
+            panic!("为 Windows 可执行文件嵌入图标与清单资源失败: {error}");
         }
     }
 }

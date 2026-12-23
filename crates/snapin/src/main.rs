@@ -100,7 +100,24 @@ fn run_preferences() -> Result<()> {
     run_settings_gui().context("启动设置中心图形界面失败")
 }
 
+/// 在 Windows 进程早期显式请求 PerMonitorV2 DPI 感知，作为清单嵌入之外的运行时双保险。
+///
+/// 即使清单因极端打包环境未生效，也能阻止 DWM 对截图与贴图窗口执行逻辑分辨率拉伸。
+#[cfg(target_os = "windows")]
+fn ensure_per_monitor_dpi_awareness() {
+    use windows_sys::Win32::UI::HiDpi::{
+        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+    // SAFETY: 该 API 为进程级只写状态配置，无指针参数且在创建任何窗口前单线程调用。
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(target_os = "windows")]
+    ensure_per_monitor_dpi_awareness();
+
     // 1. 最先解析命令行：--help 与 --version 等纯 CLI 路径立即结束，不产生副作用
     let Cli { command } = Cli::parse();
     let command = match command {

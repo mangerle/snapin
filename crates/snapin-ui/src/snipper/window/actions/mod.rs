@@ -12,6 +12,29 @@ mod pin;
 pub use pin::handle_action_pin;
 pub(crate) use pin::{build_pin_item, evaluate_pin_size_policy, PinSizeDecision};
 
+/// 将覆盖层坐标系中的选区矩形映射到无损原图坐标系。
+///
+/// 正常 1:1 对齐时原样返回，不引入浮点误差；仅当系统 DPI 缩放导致窗口尺寸与
+/// 原始抓屏图不一致时，按宽高比例还原到无损原图像素位置。
+fn map_rect_to_original(rect: &Rect, view_size: (f32, f32), image_size: (u32, u32)) -> Rect {
+    let (img_w, img_h) = (image_size.0 as f32, image_size.1 as f32);
+    let (view_w, view_h) = view_size;
+    if view_w <= 1.0
+        || view_h <= 1.0
+        || ((view_w - img_w).abs() < 0.5 && (view_h - img_h).abs() < 0.5)
+    {
+        return *rect;
+    }
+    let scale_x = img_w / view_w;
+    let scale_y = img_h / view_h;
+    Rect {
+        x: rect.x * scale_x,
+        y: rect.y * scale_y,
+        width: rect.width * scale_x,
+        height: rect.height * scale_y,
+    }
+}
+
 /// 裁剪当前选区图像并合成已绘制的矢量标注
 pub fn crop_selection_image(
     state: &mut SnipperState,
@@ -22,9 +45,15 @@ pub fn crop_selection_image(
     super::events::commit_active_text_input(state);
 
     if let SelectionState::Locked { rect, .. } = &state.viewport.selection {
-        let (px, py, pw, ph) = rect.to_pixel_bounds(original_rgba.width(), original_rgba.height());
+        let mapped = map_rect_to_original(
+            rect,
+            state.viewport.screen_size,
+            (original_rgba.width(), original_rgba.height()),
+        );
+        let (px, py, pw, ph) =
+            mapped.to_pixel_bounds(original_rgba.width(), original_rgba.height());
         if pw > 0 && ph > 0 {
-            // 无论是否有标注，首先仅截取选区尺寸的子图
+            // 无论是否有标注，首先仅截取选区尺寸的无损原图子图
             let sub_image = original_rgba.view(px, py, pw, ph).to_image();
             if !state.editor.annotations.can_undo() {
                 return Some(sub_image);

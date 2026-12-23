@@ -101,8 +101,16 @@ fn handle_cursor_position(
     context: &mut SnipperDispatchContext<'_>,
     position: PhysicalPosition<f64>,
 ) {
-    let screen_width = context.bg_image.width() as f32;
-    let screen_height = context.bg_image.height() as f32;
+    let (screen_width, screen_height) = if context.state.viewport.screen_size.0 > 1.0
+        && context.state.viewport.screen_size.1 > 1.0
+    {
+        context.state.viewport.screen_size
+    } else {
+        (
+            context.bg_image.width() as f32,
+            context.bg_image.height() as f32,
+        )
+    };
     let need_redraw = handle_cursor_move(
         context.state,
         (position.x, position.y),

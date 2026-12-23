@@ -39,6 +39,10 @@ pub struct SnipperPresenter {
     surface: PasterSurface,
     base_bg: Pixmap,
     render_pixmap: Pixmap,
+    /// 窗口尺寸与原始抓屏图不一致时保存的显示用底图副本；尺寸一致时为 `None` 以避免冗余内存。
+    display_bg: Option<RgbaImage>,
+    /// 是否对背景施加截图暗化蒙层（取色器模式为 false）。
+    dimmed: bool,
     /// 上一帧光标覆盖层快照；为空表示下一帧必须全量重绘
     overlay: Option<OverlaySnapshot>,
 }
@@ -83,25 +87,22 @@ impl SnipperPresenter {
             surface,
             base_bg,
             render_pixmap,
+            display_bg: None,
+            dimmed,
             overlay: None,
         })
     }
 
-    /// 窗口尺寸变化时重建表面、底图与提交缓冲。
+    /// 窗口尺寸变化时重建表面、显示底图与提交缓冲，同时保持原始抓屏图无损不变。
     ///
-    /// winit 全屏窗口在显示器分辨率或缩放变化时会收到 `Resized`。若继续使用
-    /// 创建时的固定缓冲，`copy_from_slice` 会因长度不一致而持续报错。这里按新尺寸
-    /// 缩放底图与背景图像，并清空增量快照，下一帧强制全量重绘。
+    /// winit 全屏窗口在显示器分辨率或混合 DPI 缩放变化时会收到 `Resized`。若直接
+    /// 覆盖原始 `bg_image`，最终复制、保存与贴图导出会永久退化为模糊的缩放图。
+    /// 此处仅维护用于屏幕显示的 `display_bg` 与 `base_bg`，清空增量快照并强制全量重绘。
     ///
     /// # Errors
     ///
     /// 像素缓冲分配、表面调整或呈现失败时返回 [`UiError`]。
-    pub fn resize(
-        &mut self,
-        width: u32,
-        height: u32,
-        bg_image: &mut RgbaImage,
-    ) -> Result<(), UiError> {
+    pub fn resize(&mut self, width: u32, height: u32, bg_image: &RgbaImage) -> Result<(), UiError> {
         let w = NonZeroU32::new(width).ok_or_else(|| UiError::Softbuffer {
             message: "窗口宽度变为零".to_string(),
         })?;
@@ -114,41 +115,13 @@ impl SnipperPresenter {
 
         self.surface.resize(w.get(), h.get())?;
 
-        self.base_bg = scale_pixmap_to(&self.base_bg, width, height)
-            .ok_or(UiError::PixmapAlloc { width, height })?;
-        if (width as i32 - bg_image.width() as i32).abs() <= 64
-            && (height as i32 - bg_image.height() as i32).abs() <= 64
-        {
-            tracing::warn!(
-                "截图覆盖层尺寸发生轻微变化（{}x{} -> {}x{}），按 1:1 物理像素裁剪对齐",
-                bg_image.width(),
-                bg_image.height(),
-                width,
-                height
-            );
-            let mut adjusted = RgbaImage::new(width, height);
-            let copy_w = bg_image.width().min(width);
-            let copy_h = bg_image.height().min(height);
-            for y in 0..copy_h {
-                for x in 0..copy_w {
-                    adjusted.put_pixel(x, y, *bg_image.get_pixel(x, y));
-                }
-            }
-            *bg_image = adjusted;
+        if width == bg_image.width() && height == bg_image.height() {
+            self.display_bg = None;
+            self.base_bg = create_base_pixmap(bg_image, width, height, self.dimmed)?;
         } else {
-            tracing::warn!(
-                "截图覆盖层尺寸与抓屏分辨率不一致（{}x{} -> {}x{}），将使用 CatmullRom 重采样（请检查系统 DPI 缩放配置）",
-                bg_image.width(),
-                bg_image.height(),
-                width,
-                height
-            );
-            *bg_image = image::imageops::resize(
-                bg_image,
-                width,
-                height,
-                image::imageops::FilterType::CatmullRom,
-            );
+            self.display_bg = Some(build_display_bg(bg_image, width, height));
+            self.base_bg = scale_pixmap_to(&self.base_bg, width, height)
+                .ok_or(UiError::PixmapAlloc { width, height })?;
         }
         self.render_pixmap =
             Pixmap::new(width, height).ok_or(UiError::PixmapAlloc { width, height })?;
@@ -169,10 +142,33 @@ impl SnipperPresenter {
         state: &mut SnipperState,
         bg_image: &RgbaImage,
     ) -> Result<(), UiError> {
+        let render_bg = self.display_bg.as_ref().unwrap_or(bg_image);
         if self.can_incremental(state) {
-            self.render_incremental(state, bg_image);
+            let mut prev = self.overlay.take();
+            if let Some(previous) = prev.as_ref() {
+                restore_previous_overlay(
+                    &mut self.render_pixmap,
+                    &self.base_bg,
+                    previous,
+                    render_bg,
+                );
+            }
+            {
+                let canvas = Self::build_canvas(&self.base_bg, state, render_bg);
+                let mut pixmap_mut = self.render_pixmap.as_mut();
+                canvas.render_idle_overlay(&mut pixmap_mut, false);
+                canvas.render_status_message(&mut pixmap_mut);
+            }
+            let (width, height) = (self.render_pixmap.width(), self.render_pixmap.height());
+            prev = Some(self.next_overlay_snapshot(state, width, height));
+            self.overlay = prev;
         } else {
-            self.render_full(state, bg_image);
+            let mut canvas = Self::build_canvas(&self.base_bg, state, render_bg);
+            {
+                let mut pixmap_mut = self.render_pixmap.as_mut();
+                canvas.render(&mut pixmap_mut);
+            }
+            self.overlay = Self::capture_overlay(state, &self.render_pixmap);
         }
 
         let _ = self.surface.present(&self.render_pixmap)?;
@@ -193,47 +189,6 @@ impl SnipperPresenter {
             && state.editor.annotation.active_text_input.is_none()
             && prev.hovered_window == state.viewport.hovered_window
             && prev.magnifier_signature == magnifier_signature(&state.viewport.magnifier)
-    }
-
-    /// 全量重绘：恢复底图后绘制全部图层，并记录可供下一次增量复用的覆盖层快照。
-    fn render_full(&mut self, state: &mut SnipperState, bg_image: &RgbaImage) {
-        let mut canvas = Self::build_canvas(&self.base_bg, state, bg_image);
-        {
-            let mut pixmap_mut = self.render_pixmap.as_mut();
-            canvas.render(&mut pixmap_mut);
-        }
-
-        self.overlay = Self::capture_overlay(state, &self.render_pixmap);
-    }
-
-    /// 增量重绘：抹除上一帧光标覆盖层，重绘悬停边框、放大镜与状态提示，只同步局部像素。
-    fn render_incremental(&mut self, state: &mut SnipperState, bg_image: &RgbaImage) {
-        let Some(prev) = self.overlay.take() else {
-            return;
-        };
-        let (width, height) = (self.render_pixmap.width(), self.render_pixmap.height());
-        self.restore_previous_overlay(&prev, bg_image);
-        self.redraw_incremental_overlay(state, bg_image);
-        let next = self.next_overlay_snapshot(state, width, height);
-        self.overlay = Some(next);
-    }
-
-    /// 抹除上一帧覆盖层；悬停窗口内的像素使用原始屏幕图恢复。
-    fn restore_previous_overlay(&mut self, previous: &OverlaySnapshot, bg_image: &RgbaImage) {
-        if let Some(rect) = previous.magnifier_rect {
-            self.restore_covered_region(&rect, previous.hovered_window, bg_image);
-        }
-        if let Some(rect) = previous.status_rect {
-            self.restore_covered_region(&rect, previous.hovered_window, bg_image);
-        }
-    }
-
-    /// 悬停区域未变化时只重绘边框、放大镜与状态提示。
-    fn redraw_incremental_overlay(&mut self, state: &mut SnipperState, bg_image: &RgbaImage) {
-        let canvas = Self::build_canvas(&self.base_bg, state, bg_image);
-        let mut pixmap_mut = self.render_pixmap.as_mut();
-        canvas.render_idle_overlay(&mut pixmap_mut, false);
-        canvas.render_status_message(&mut pixmap_mut);
     }
 
     /// 计算本帧覆盖层快照，供下一帧增量恢复。
@@ -267,54 +222,6 @@ impl SnipperPresenter {
             magnifier_rect,
             status_rect,
             magnifier_signature: magnifier_signature(&state.viewport.magnifier),
-        }
-    }
-
-    /// 用底图恢复指定覆盖区域：悬停窗口内使用原始屏幕像素，其余使用预计算底图。
-    fn restore_covered_region(&mut self, rect: &Rect, hovered: Option<Rect>, bg_image: &RgbaImage) {
-        let width = self.render_pixmap.width();
-        let height = self.render_pixmap.height();
-        let Some((px, py, pw, ph)) = covering_pixel_bounds(rect, width, height) else {
-            return;
-        };
-        let hover_bounds = hovered.and_then(|r| covering_pixel_bounds(&r, width, height));
-
-        let stride = width as usize * 4;
-        let base = self.base_bg.data();
-        let original = bg_image.as_raw();
-        let dest = self.render_pixmap.data_mut();
-
-        for row in 0..ph as usize {
-            let y = py as usize + row;
-            let start = y * stride + px as usize * 4;
-            let len = pw as usize * 4;
-
-            if let (Some(dest_row), Some(base_row)) = (
-                dest.get_mut(start..start + len),
-                base.get(start..start + len),
-            ) {
-                dest_row.copy_from_slice(base_row);
-            }
-
-            let Some((hx, hy, hw, hh)) = hover_bounds else {
-                continue;
-            };
-            if y < hy as usize || y >= (hy + hh) as usize {
-                continue;
-            }
-            let left = px.max(hx) as usize;
-            let right = (px + pw).min(hx + hw) as usize;
-            if right <= left {
-                continue;
-            }
-            let offset = y * stride + left * 4;
-            let bytes = (right - left) * 4;
-            if let (Some(dest_slice), Some(original_slice)) = (
-                dest.get_mut(offset..offset + bytes),
-                original.get(offset..offset + bytes),
-            ) {
-                dest_slice.copy_from_slice(original_slice);
-            }
         }
     }
 
@@ -397,6 +304,125 @@ impl SnipperPresenter {
             ),
             magnifier_signature: magnifier_signature(&state.viewport.magnifier),
         })
+    }
+}
+
+/// 抹除上一帧覆盖层；悬停窗口内的像素使用显示用底图恢复。
+fn restore_previous_overlay(
+    render_pixmap: &mut Pixmap,
+    base_bg: &Pixmap,
+    previous: &OverlaySnapshot,
+    bg_image: &RgbaImage,
+) {
+    if let Some(rect) = previous.magnifier_rect {
+        restore_covered_region(
+            render_pixmap,
+            base_bg,
+            &rect,
+            previous.hovered_window,
+            bg_image,
+        );
+    }
+    if let Some(rect) = previous.status_rect {
+        restore_covered_region(
+            render_pixmap,
+            base_bg,
+            &rect,
+            previous.hovered_window,
+            bg_image,
+        );
+    }
+}
+
+/// 用底图恢复指定覆盖区域：悬停窗口内使用原始屏幕像素，其余使用预计算底图。
+fn restore_covered_region(
+    render_pixmap: &mut Pixmap,
+    base_bg: &Pixmap,
+    rect: &Rect,
+    hovered: Option<Rect>,
+    bg_image: &RgbaImage,
+) {
+    let width = render_pixmap.width();
+    let height = render_pixmap.height();
+    let Some((px, py, pw, ph)) = covering_pixel_bounds(rect, width, height) else {
+        return;
+    };
+    let hover_bounds = hovered.and_then(|r| covering_pixel_bounds(&r, width, height));
+
+    let stride = width as usize * 4;
+    let base = base_bg.data();
+    let original = bg_image.as_raw();
+    let dest = render_pixmap.data_mut();
+
+    for row in 0..ph as usize {
+        let y = py as usize + row;
+        let start = y * stride + px as usize * 4;
+        let len = pw as usize * 4;
+
+        if let (Some(dest_row), Some(base_row)) = (
+            dest.get_mut(start..start + len),
+            base.get(start..start + len),
+        ) {
+            dest_row.copy_from_slice(base_row);
+        }
+
+        let Some((hx, hy, hw, hh)) = hover_bounds else {
+            continue;
+        };
+        if y < hy as usize || y >= (hy + hh) as usize {
+            continue;
+        }
+        let left = px.max(hx) as usize;
+        let right = (px + pw).min(hx + hw) as usize;
+        if right <= left {
+            continue;
+        }
+        let offset = y * stride + left * 4;
+        let bytes = (right - left) * 4;
+        if let (Some(dest_slice), Some(original_slice)) = (
+            dest.get_mut(offset..offset + bytes),
+            original.get(offset..offset + bytes),
+        ) {
+            dest_slice.copy_from_slice(original_slice);
+        }
+    }
+}
+
+/// 根据无损原图生成仅用于覆盖层显示的缩放或裁剪副本。
+fn build_display_bg(bg_image: &RgbaImage, width: u32, height: u32) -> RgbaImage {
+    if (width as i32 - bg_image.width() as i32).abs() <= 64
+        && (height as i32 - bg_image.height() as i32).abs() <= 64
+    {
+        tracing::warn!(
+            "截图覆盖层尺寸发生轻微变化（{}x{} -> {}x{}），显示缓冲按 1:1 物理像素裁剪对齐，导出仍保留原图",
+            bg_image.width(),
+            bg_image.height(),
+            width,
+            height
+        );
+        let mut adjusted = RgbaImage::new(width, height);
+        let copy_w = bg_image.width().min(width);
+        let copy_h = bg_image.height().min(height);
+        for y in 0..copy_h {
+            for x in 0..copy_w {
+                adjusted.put_pixel(x, y, *bg_image.get_pixel(x, y));
+            }
+        }
+        adjusted
+    } else {
+        tracing::warn!(
+            "截图覆盖层尺寸与抓屏分辨率不一致（{}x{} -> {}x{}），显示缓冲使用 CatmullRom 重采样，导出仍保留无损原图",
+            bg_image.width(),
+            bg_image.height(),
+            width,
+            height
+        );
+        image::imageops::resize(
+            bg_image,
+            width,
+            height,
+            image::imageops::FilterType::CatmullRom,
+        )
     }
 }
 
