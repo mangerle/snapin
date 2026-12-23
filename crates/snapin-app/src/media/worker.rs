@@ -9,7 +9,7 @@
 use super::save::{execute_save_paster, execute_save_screenshot, SavePasterRequest};
 use super::translate::{build_translation_items, to_service_provider, TranslationPlacement};
 use super::OcrCache;
-use snapin_config::config::Config;
+use snapin_config::config::{Config, TranslateProvider};
 use snapin_platform::pick_save_path;
 use snapin_ports::{MediaJob, MediaJobOutcome, OcrExportFormat, OcrTextItem, QrCodeItem};
 use snapin_render::{
@@ -18,7 +18,7 @@ use snapin_render::{
 use snapin_runtime::TaskRuntime;
 use snapin_service::ocr::{LocalPpOcrEngine, OcrEngine, OcrResult, OcrTextBlock};
 use snapin_service::qr::decode_qr_codes;
-use snapin_service::{create_translator, Translator, TranslatorOptions};
+use snapin_service::{create_translator, ServiceTranslateProvider, Translator, TranslatorOptions};
 use snapin_storage::{
     ensure_output_directory, save_image_to_path, save_image_with_config, suggest_save_path,
 };
@@ -427,17 +427,37 @@ async fn translate_blocks(
     if context.cancel.load(Ordering::Acquire) {
         return Err(cancelled());
     }
+    let target_lang = context.config.translate.target_language.as_str();
     let translator = build_translator(context.config);
-    let translated = translator
-        .translate_batch(
-            &texts,
-            "auto",
-            context.config.translate.target_language.as_str(),
-        )
+    let translated = match translator
+        .translate_batch(&texts, "auto", target_lang)
         .await
-        .map_err(|error| MediaJobOutcome::Failed {
-            message: error.to_string(),
-        })?;
+    {
+        Ok(translated) => translated,
+        Err(error) if context.config.translate.provider == TranslateProvider::BingFree => {
+            tracing::warn!("必应免费翻译失败，自动降级至谷歌免费通道重试，原因: {error}");
+            if context.cancel.load(Ordering::Acquire) {
+                return Err(cancelled());
+            }
+            let fallback = create_translator(&TranslatorOptions {
+                provider: ServiceTranslateProvider::GoogleFree,
+                ..TranslatorOptions::default()
+            });
+            fallback
+                .translate_batch(&texts, "auto", target_lang)
+                .await
+                .map_err(|fallback_error| MediaJobOutcome::Failed {
+                    message: format!(
+                        "必应翻译失败（{error}），且谷歌备用通道同样失败（{fallback_error}）"
+                    ),
+                })?
+        }
+        Err(error) => {
+            return Err(MediaJobOutcome::Failed {
+                message: error.to_string(),
+            })
+        }
+    };
     if context.cancel.load(Ordering::Acquire) {
         return Err(cancelled());
     }

@@ -16,8 +16,8 @@ pub fn shared_client() -> Client {
     SHARED_CLIENT
         .get_or_init(|| {
             Client::builder()
-                .connect_timeout(Duration::from_secs(3))
-                .timeout(Duration::from_secs(5))
+                .connect_timeout(Duration::from_secs(6))
+                .timeout(Duration::from_secs(12))
                 // 必应免费接口的令牌与 Cookie 绑定同一次页面访问，必须保留服务端下发的 Cookie
                 .cookie_store(true)
                 .build()
@@ -36,9 +36,9 @@ pub fn shared_client() -> Client {
 /// 需要时结合上下文记录，但绝不把 URL 写入日志。
 pub fn network_error(provider: &str, error: reqwest::Error) -> ServiceError {
     let message = if error.is_timeout() {
-        "请求超时"
+        "请求超时（请检查网络连接或代理状态）"
     } else if error.is_connect() {
-        "建立连接失败"
+        "建立连接失败（若使用代理，请检查系统代理或网络设置）"
     } else if error.is_body() {
         "读取响应体失败"
     } else if error.is_decode() {

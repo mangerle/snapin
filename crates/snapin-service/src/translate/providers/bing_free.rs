@@ -29,7 +29,7 @@ const BING_PAGE: &str = "https://www.bing.com/translator";
 const BING_USER_AGENT: &str =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
 
-/// 页面内嵌的接口版本标识，与 IG 一同放入查询串
+/// 页面内嵌的默认接口版本标识，页面未包含 data-iid 时回退使用
 const BING_IID: &str = "translator.5025";
 
 /// 单次翻译会话：复用页面访问建立的连接、区域端点与防滥用令牌
@@ -38,7 +38,9 @@ struct BingSession {
     client: Client,
     endpoint: String,
     referer: String,
+    origin: Option<String>,
     ig: String,
+    iid: String,
     key: String,
     token: String,
 }
@@ -71,22 +73,28 @@ impl BingFreeTranslator {
         }
     }
 
-    /// 抓取页面并解析出本次会话所需的 IG 与防滥用令牌
+    /// 抓取页面并解析出本次会话所需的 IG、IID 与防滥用令牌
     async fn fetch_session(&self) -> Result<BingSession, ServiceError> {
-        let (html, endpoint, referer) = self.fetch_page().await?;
+        let (html, endpoint, referer, origin) = self.fetch_page().await?;
         let (ig, key, token) = parse_session_tokens(&html)?;
+        let iid = extract_between(&html, "data-iid=\"", '"')
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(BING_IID)
+            .to_string();
         Ok(BingSession {
             client: self.client.clone(),
             endpoint,
             referer,
+            origin,
             ig,
+            iid,
             key,
             token,
         })
     }
 
-    /// 抓取必应翻译页面并返回 HTML、区域端点和 Referer。
-    async fn fetch_page(&self) -> Result<(String, String, String), ServiceError> {
+    /// 抓取必应翻译页面并返回 HTML、区域端点、Referer 与 Origin。
+    async fn fetch_page(&self) -> Result<(String, String, String, Option<String>), ServiceError> {
         let response = self
             .client
             .get(self.page.as_str())
@@ -97,13 +105,20 @@ impl BingFreeTranslator {
         // 页面可能按出口地区重定向（如 www → cn），翻译请求必须跟随到同一区域域名
         let endpoint = regional_endpoint(response.url(), &self.endpoint);
         let referer = response.url().to_string();
+        let origin = response
+            .url()
+            .host_str()
+            .map(|host| match response.url().port() {
+                Some(port) => format!("{}://{host}:{port}", response.url().scheme()),
+                None => format!("{}://{host}", response.url().scheme()),
+            });
         check_status("bing_free", &response)?;
         let body = read_limited_body("bing_free", response).await?;
         let html = String::from_utf8(body).map_err(|error| ServiceError::ResponseFormat {
             provider: "bing_free".to_string(),
             message: format!("必应翻译页面不是合法 UTF-8: {error}"),
         })?;
-        Ok((html, endpoint, referer))
+        Ok((html, endpoint, referer, origin))
     }
 }
 
@@ -148,7 +163,7 @@ impl BingFreeTranslator {
     async fn translate_one(
         session: &BingSession,
         text: &str,
-        from_lang: Option<&str>,
+        from_lang: &str,
         to_lang: &str,
     ) -> Result<String, ServiceError> {
         let trimmed = text.trim();
@@ -174,25 +189,30 @@ impl BingFreeTranslator {
 async fn request_translation(
     session: &BingSession,
     text: &str,
-    from_lang: Option<&str>,
+    from_lang: &str,
     to_lang: &str,
 ) -> Result<Vec<u8>, ServiceError> {
     let url = format!(
-        "{}?isVertical=1&IG={}&IID={BING_IID}",
-        session.endpoint, session.ig
+        "{}?isVertical=1&IG={}&IID={}",
+        session.endpoint, session.ig, session.iid
     );
-    let mut form: Vec<(&str, &str)> = vec![("to", to_lang), ("text", text)];
-    if let Some(from_lang) = from_lang {
-        form.push(("fromLang", from_lang));
-    }
-    form.push(("token", session.token.as_str()));
-    form.push(("key", session.key.as_str()));
+    let form: Vec<(&str, &str)> = vec![
+        ("fromLang", from_lang),
+        ("to", to_lang),
+        ("text", text),
+        ("token", session.token.as_str()),
+        ("key", session.key.as_str()),
+    ];
 
-    let response = session
+    let mut request = session
         .client
         .post(url)
         .header(reqwest::header::USER_AGENT, BING_USER_AGENT)
-        .header(reqwest::header::REFERER, session.referer.as_str())
+        .header(reqwest::header::REFERER, session.referer.as_str());
+    if let Some(origin) = &session.origin {
+        request = request.header(reqwest::header::ORIGIN, origin.as_str());
+    }
+    let response = request
         .form(&form)
         .send()
         .await
@@ -302,9 +322,9 @@ impl Translator for BingFreeTranslator {
         }
 
         let from_lang = if from == "auto" {
-            None
+            "auto-detect".to_string()
         } else {
-            Some(normalize_language(TranslateProvider::BingFree, from).to_string())
+            normalize_language(TranslateProvider::BingFree, from).to_string()
         };
         let to_lang = normalize_language(TranslateProvider::BingFree, to).to_string();
 
@@ -317,8 +337,7 @@ impl Translator for BingFreeTranslator {
                 let from_lang = from_lang.clone();
                 let to_lang = to_lang.clone();
                 async move {
-                    let result =
-                        Self::translate_one(&session, &text, from_lang.as_deref(), &to_lang).await;
+                    let result = Self::translate_one(&session, &text, &from_lang, &to_lang).await;
                     (index, result)
                 }
             })
@@ -355,5 +374,16 @@ mod tests {
             regional_endpoint(&cn, BING_ENDPOINT),
             "https://cn.bing.com/ttranslatev3"
         );
+    }
+
+    /// 页面包含 data-iid 时应提取实际值，缺失时回退默认标识
+    #[test]
+    fn test_extract_iid_from_page_html() {
+        let html = r#"<div data-iid="translator.5023"></div>"#;
+        assert_eq!(
+            extract_between(html, "data-iid=\"", '"'),
+            Some("translator.5023")
+        );
+        assert_eq!(extract_between("<div></div>", "data-iid=\"", '"'), None);
     }
 }

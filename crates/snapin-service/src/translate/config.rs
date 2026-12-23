@@ -7,9 +7,9 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TranslateProvider {
     /// 微软必应免费接口
-    #[default]
     BingFree,
-    /// 谷歌翻译免费接口
+    /// 谷歌翻译免费接口（默认，与上层配置一致）
+    #[default]
     GoogleFree,
     /// 百度翻译开放平台
     Baidu,
