@@ -119,6 +119,13 @@ impl SnipperPresenter {
         if (width as i32 - bg_image.width() as i32).abs() <= 64
             && (height as i32 - bg_image.height() as i32).abs() <= 64
         {
+            tracing::warn!(
+                "截图覆盖层尺寸发生轻微变化（{}x{} -> {}x{}），按 1:1 物理像素裁剪对齐",
+                bg_image.width(),
+                bg_image.height(),
+                width,
+                height
+            );
             let mut adjusted = RgbaImage::new(width, height);
             let copy_w = bg_image.width().min(width);
             let copy_h = bg_image.height().min(height);
@@ -129,11 +136,18 @@ impl SnipperPresenter {
             }
             *bg_image = adjusted;
         } else {
+            tracing::warn!(
+                "截图覆盖层尺寸与抓屏分辨率不一致（{}x{} -> {}x{}），将使用 CatmullRom 重采样（请检查系统 DPI 缩放配置）",
+                bg_image.width(),
+                bg_image.height(),
+                width,
+                height
+            );
             *bg_image = image::imageops::resize(
                 bg_image,
                 width,
                 height,
-                image::imageops::FilterType::Triangle,
+                image::imageops::FilterType::CatmullRom,
             );
         }
         self.render_pixmap =
