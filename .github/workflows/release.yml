@@ -92,7 +92,18 @@ jobs:
 
       - name: 编译并打包 Linux DEB 与 AppImage
         run: |
-          cargo packager --release -p snapin --formats deb,appimage
+          cargo packager --release -p snapin --formats deb
+          if ! cargo packager --release -p snapin --formats appimage; then
+            # 新版 appimagetool 要求 AppRun 至少为 0755，cargo-packager 缓存文件可能为 0744
+            if [ -d "$HOME/.cache/.cargo-packager/AppImage" ]; then
+              chmod 0755 "$HOME/.cache/.cargo-packager/AppImage"/AppRun-* 2>/dev/null || true
+            fi
+            if [ -d "target/release/.cargo-packager/appimage/snapin.AppDir" ]; then
+              chmod -R a+rX target/release/.cargo-packager/appimage/snapin.AppDir
+              chmod 0755 target/release/.cargo-packager/appimage/snapin.AppDir/AppRun 2>/dev/null || true
+            fi
+            cargo packager --release -p snapin --formats appimage
+          fi
 
       - name: 基于 DEB 包转换生成 RPM 软件包
         run: |
